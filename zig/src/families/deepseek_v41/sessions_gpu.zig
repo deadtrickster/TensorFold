@@ -44,6 +44,8 @@ pub const Options = struct {
     rewind: bool = false,
     /// TF_DSV41_SESSION_DISK_THREAD=1: files written and read on the store's thread, the wait agreed (session_jobs.zig)
     disk_thread: bool = false,
+    /// TF_DSV41_SESSION_KEEP_REPLY (default 1): the served shape saves a turn's end, the reply included
+    keep_reply: bool = true,
 };
 
 fn flag(name: [:0]const u8) !bool {
@@ -85,6 +87,7 @@ pub fn optionsFromEnv() !Options {
         if (!quiet) std.log.scoped(.dsv41).err("TF_DSV41_SESSION_DISK_THREAD=1 does not go with TF_DSV41_SESSION_RESIDENT_GIB", .{});
         return error.InvalidEnvironment;
     }
+    o.keep_reply = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_KEEP_REPLY", o.keep_reply);
     return o;
 }
 
@@ -454,6 +457,9 @@ pub const Sessions = struct {
         const h = &s.hist[s.cur()];
         if (h.items.len != s.f.slot.pos or s.f.slot.pending != null) return error.BadWindow;
         if (pf.state(s.f).mode == .replay and s.f.slot.ced.hi != s.f.slot.pos) return error.BadWindow;
+        // a stash shorter than the tail leans on decoder rings an NVMe entry does not describe: no snapshot
+        const st = &s.f.slot.ced;
+        if (pf.state(s.f).mode == .replay and st.dec != null and st.from > 0 and st.hi - st.from < ced.keep) return null;
         try s.f.sendSess(.prompt, 0);
         if (h.items.len == 0) return null;
         const snap = try s.snapshot();

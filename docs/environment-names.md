@@ -599,6 +599,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_SESSION_DISK_GIB` | tool, test | other |
 | `TF_DSV41_SESSION_DISK_MIN` | tool, test | other |
 | `TF_DSV41_SESSION_DISK_THREAD` | tool, test | other |
+| `TF_DSV41_SESSION_KEEP_REPLY` | tool, test | other |
 | `TF_DSV41_SESSION_MARKS` | release, tool, test | other |
 | `TF_DSV41_SESSION_RAM_MIB` | tool, test | other |
 | `TF_DSV41_SESSION_RESIDENT` | tool, test | other |

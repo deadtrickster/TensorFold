@@ -261,3 +261,53 @@ test "CED restore or rewind cannot reuse stale rows before the replacement segme
         try t.expectEqualSlices(u32, &replacement, &got);
     }
 }
+
+test "a saved reply: the decoder's rings stand in for the stash rows before the restored turn's end" {
+    const t = std.testing;
+    var ids: [400]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(7 + i);
+    // the prompt prefilled [0, 299), then the verify row and the reply decoded to 340: the stash ends at 299
+    var s: Stash = .{};
+    s.extend(0, ids[0..299]);
+    try t.expectEqual(@as(?u64, null), s.dec);
+    // the next prompt adds 20 rows after the reply: the decoder ran [172, 340), the stash holds [340, 360)
+    s.extend(340, ids[340..360]);
+    try t.expectEqual(@as(?u64, 299 - keep), s.dec);
+    const tl = tailOf(360);
+    try t.expect(!s.covers(tl.r0, 360));
+    try t.expectEqual(@as(?Stash.Replay, null), s.replay(tl.r0, 360, false));
+    try t.expectEqual(Stash.Replay{ .at = 340, .m = 20, .floor = tl.r0 }, s.replay(tl.r0, 360, true).?);
+    // a longer suffix still short of the tail: the stashed rows from the turn's end
+    s.extend(360, ids[360..400]);
+    try t.expectEqual(Stash.Replay{ .at = 340, .m = 60, .floor = tailOf(400).r0 }, s.replay(tailOf(400).r0, 400, true).?);
+    // a whole tail is the plain replay, the knob either way
+    var w: Stash = .{};
+    w.extend(0, ids[0..300]);
+    try t.expectEqual(Stash.Replay{ .at = 173, .m = keep, .floor = 173 }, w.replay(173, 300, false).?);
+}
+
+test "a saved reply resumed with nothing to prefill: the decoder already ran to the end" {
+    const t = std.testing;
+    var ids: [200]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(1 + i);
+    var s: Stash = .{};
+    s.extend(0, ids[0..150]);
+    try t.expectEqual(Stash.Replay{ .at = 180, .m = 0, .floor = 180 }, s.replay(tailOf(180).r0, 180, true).?);
+    try t.expectEqual(@as(?Stash.Replay, null), s.replay(tailOf(180).r0, 180, false));
+}
+
+test "a rewind or a restore elsewhere is no decoder range" {
+    const t = std.testing;
+    var ids: [300]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(1 + i);
+    var s: Stash = .{};
+    s.extend(0, ids[0..300]);
+    s.extend(100, ids[100..110]);
+    try t.expectEqual(@as(?u64, null), s.dec);
+    try t.expectEqual(@as(?Stash.Replay, null), s.replay(tailOf(110).r0, 110, true));
+    // a fresh stash (a full-mode entry's zeros) gains no range from a forward gap
+    var z: Stash = .{};
+    z.extend(50, ids[50..60]);
+    try t.expectEqual(@as(?u64, null), z.dec);
+    try t.expectEqual(@as(?Stash.Replay, null), z.replay(0, 60, true));
+}
