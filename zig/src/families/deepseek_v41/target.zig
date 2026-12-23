@@ -168,6 +168,11 @@ pub const GpuTarget = struct {
     }
 
     /// TF_DSV41_SESSION_MARKS: 0 (default) | 1.
+    /// The served shape in replay mode saves a turn's end (TF_DSV41_SESSION_KEEP_REPLY).
+    fn keepsReply(t: *const GpuTarget) bool {
+        return t.f.keep_reply and pf.state(t.f).mode == .replay;
+    }
+
     pub fn sessionMarksEnv() !bool {
         return @import("sys").environment.read(bool, "TF_DSV41_SESSION_MARKS", false);
     }
@@ -724,6 +729,8 @@ pub const GpuTarget = struct {
             const tl = ced.tailOf(end);
             if (tl.m <= 32) continue;
             if (q.slot < t.slot_media.len and t.slot_media[q.slot].plan.reads(tl.r0, end)) continue;
+            // a tail over a saved reply replays alone (`finish`: the stashed part only)
+            if (t.rows) |b| if (!b.ss.state(q.slot).ced.covers(tl.r0, end)) continue;
             segs[n] = .{ .slot = q.slot, .start = tl.r0, .ids = ids[tl.r0..end] };
             n += 1;
         }
@@ -856,13 +863,29 @@ pub const GpuTarget = struct {
                     try b.release(slot);
                 };
                 return;
+            } else if (t.keepsReply()) {
+                // the unverified window goes; the entry ends at the last kept row
+                try b.drop(slot);
+                b.saveTurn(slot, ss) catch |e| {
+                    if (!quiet) std.log.scoped(.dsv41).warn("sessions: slot {d}: the turn's end not saved ({t})", .{ slot, e });
+                    try b.release(slot);
+                };
+                return;
             };
             return b.release(slot);
         }
         if (slot != 0) return error.Slots;
         t.tree.clear();
         if (t.sessions) |ss| {
-            if (t.own_prefill and t.prompt_tail == .verify) return t.f.release();
+            if (t.own_prefill and t.prompt_tail == .verify) {
+                if (!t.keepsReply()) return t.f.release();
+                if (t.f.slot.pending != null) try t.f.drop();
+                _ = ss.save() catch {
+                    try t.f.release();
+                    return;
+                };
+                return;
+            }
             if (t.f.slot.pending) |w| try t.f.keep(w.n - 1);
             _ = ss.save() catch {
                 try t.f.release();

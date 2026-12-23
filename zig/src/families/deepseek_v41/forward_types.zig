@@ -16,10 +16,16 @@ pub fn StashOf(comptime ring_rows: u32) type {
         from: u64 = 0,
         hi: u64 = 0,
         ids: [ring_rows]u32 = @splat(0),
+        /// The decoder's own rings hold [dec, from): set by a gap over decoded rows. Never serialized.
+        dec: ?u64 = null,
 
-        /// A segment at `start`; a gap starts the stash over there.
+        /// A segment at `start`; a gap starts the stash over there. A forward gap is rows the decoder
+        /// ran on (decode), so the decoder rings stay valid from the old stash's first row to `start`.
         pub fn extend(s: *@This(), start: u64, ids: []const u32) void {
-            if (s.hi != start) s.from = start;
+            if (s.hi != start) {
+                s.dec = if (s.hi < start and s.hi > 0) s.lo() else null;
+                s.from = start;
+            }
             for (ids, 0..) |t, i| s.ids[@intCast((start + i) % ring_rows)] = t;
             s.hi = start + ids.len;
         }
@@ -32,6 +38,20 @@ pub fn StashOf(comptime ring_rows: u32) type {
         /// The replay check: the stash ends at `end` and holds [r0, end).
         pub fn covers(s: *const @This(), r0: u64, end: u64) bool {
             return s.hi == end and s.lo() <= r0 and end - r0 <= keep;
+        }
+
+        /// The decoder replay of the tail [r0, end): the stashed rows [at, end), each row's window from `floor`.
+        pub const Replay = struct { at: u64, m: u32, floor: u64 };
+
+        /// `covers`, or (`keep_reply`) the stashed part of the tail over decoder rings that hold the rest;
+        /// m = 0: the decoder already ran to `end`. Null: a gap.
+        pub fn replay(s: *const @This(), r0: u64, end: u64, keep_reply: bool) ?Replay {
+            if (s.covers(r0, end)) return .{ .at = r0, .m = @intCast(end - r0), .floor = r0 };
+            if (!keep_reply or end - r0 > keep) return null;
+            if (s.hi < end and s.hi > 0) return .{ .at = end, .m = 0, .floor = end };
+            const d = s.dec orelse return null;
+            if (s.hi != end or s.from <= r0 or d >= s.from) return null;
+            return .{ .at = s.from, .m = @intCast(end - s.from), .floor = @max(d, r0) };
         }
 
         /// The ids of positions [r0, end) (`covers` first).

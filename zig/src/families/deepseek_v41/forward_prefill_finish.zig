@@ -142,6 +142,7 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
         const end = f.slot.pos;
         const tl = ced.tailOf(end);
         if (tl.m == 0) return error.BadWindow;
+        // batched runs take whole tails only (target.zig `replays` leaves a saved reply's to `finish`)
         if (!f.slot.ced.covers(tl.r0, end)) {
             log.err("CED replay of [{d}, {d}), but the stash holds [{d}, {d})", .{ tl.r0, end, f.slot.ced.lo(), f.slot.ced.hi });
             return error.StashGap;
@@ -191,12 +192,20 @@ pub fn finish(f: *Forward) !void {
     if (st.mode != .replay) return;
     if (f.slot.pending != null) return error.BadWindow;
     const end = f.slot.pos;
-    const t = ced.tailOf(end);
-    if (t.m == 0) return;
-    if (!f.slot.ced.covers(t.r0, end)) {
-        log.err("CED replay of [{d}, {d}), but the stash holds [{d}, {d})", .{ t.r0, end, f.slot.ced.lo(), f.slot.ced.hi });
+    const tail = ced.tailOf(end);
+    if (tail.m == 0) return;
+    // over a saved reply the decoder's rings hold the rows before the stash: only the stashed rows replay
+    const rp = f.slot.ced.replay(tail.r0, end, f.keep_reply) orelse {
+        log.err("CED replay of [{d}, {d}), but the stash holds [{d}, {d})", .{ tail.r0, end, f.slot.ced.lo(), f.slot.ced.hi });
         return error.StashGap;
+    };
+    if (rp.m == 0) {
+        try k4Release(f);
+        try longpf.release(&st.long, f.runner);
+        st.taps_rows = 0;
+        return;
     }
+    const t: ced.Tail = .{ .r0 = rp.at, .m = rp.m };
     try ready(f);
     var sa = std.heap.ArenaAllocator.init(f.gpa);
     defer sa.deinit();
@@ -209,6 +218,8 @@ pub fn finish(f: *Forward) !void {
     f.ids = ids;
     f.slot.pending = .{ .start = t.r0, .n = t.m };
     defer f.slot.pending = null;
+    f.replay_floor = rp.floor;
+    defer f.replay_floor = null;
     st.layers = layers;
     st.moe = 0;
     f.runner.glue = .{ .ctx = f, .run = glueFn };

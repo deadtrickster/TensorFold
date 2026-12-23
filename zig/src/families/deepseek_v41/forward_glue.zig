@@ -104,7 +104,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         if (g) |gr| return k.positionsDev(gr.statics.startDev(), p.n, try r.tensorAddr(t[0]), try r.tensorAddr(t[1]), try r.tensorAddr(t[2]));
         try k.positions(@intCast(p.start), p.n, try r.tensorAddr(t[0]), try r.tensorAddr(t[1]), try r.tensorAddr(t[2]));
         // CED's decoder replay: every row's window starts at the pass's first row (replay.finish's ctx.lo)
-        if (c.args.len == 4) try r.d.check(r.d.api.cuMemsetD32Async(try r.tensorAddr(t[2]), @bitCast(@as(i32, @intCast(c.args[3].arg.i))), p.n, s), "cuMemsetD32Async");
+        if (c.args.len == 4) {
+            const lo: i64 = if (f.replay_floor) |x| @intCast(x) else c.args[3].arg.i;
+            try r.d.check(r.d.api.cuMemsetD32Async(try r.tensorAddr(t[2]), @bitCast(@as(i32, @intCast(lo))), p.n, s), "cuMemsetD32Async");
+        }
         return;
     }
     if (g != null and std.mem.eql(u8, step, "embed")) {

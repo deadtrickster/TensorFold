@@ -43,6 +43,10 @@ pub const Slot = struct {
 
 pub const Forward = struct {
     logprobs: @import("logprob_gpu.zig").State = .{},
+    /// TF_DSV41_SESSION_KEEP_REPLY: a served turn's end is saved; its decoder rings stand in for the stash
+    keep_reply: bool = false,
+    /// a one-slot decoder replay's window start when it is below the replay's first row (glue `positions`)
+    replay_floor: ?u64 = null,
     gpa: std.mem.Allocator,
     cfg: *const Config,
     widths: *const block.Widths,

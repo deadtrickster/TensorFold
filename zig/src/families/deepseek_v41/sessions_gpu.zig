@@ -40,6 +40,8 @@ pub const Options = struct {
     delta: bool = false,
     /// TF_DSV41_SESSION_SLOTS=1: the store with several live slots too (default off)
     several: bool = false,
+    /// TF_DSV41_SESSION_KEEP_REPLY (default 1): the served shape saves a turn's end, the reply included
+    keep_reply: bool = true,
 };
 
 fn flag(name: [:0]const u8) !bool {
@@ -74,6 +76,7 @@ pub fn optionsFromEnv() !Options {
     o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
     o.delta = try flag("TF_DSV41_SESSION_DELTA");
     o.several = try flag("TF_DSV41_SESSION_SLOTS");
+    o.keep_reply = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_KEEP_REPLY", o.keep_reply);
     return o;
 }
 
@@ -428,6 +431,9 @@ pub const Sessions = struct {
         const h = &s.hist[s.cur()];
         if (h.items.len != s.f.slot.pos or s.f.slot.pending != null) return error.BadWindow;
         if (pf.state(s.f).mode == .replay and s.f.slot.ced.hi != s.f.slot.pos) return error.BadWindow;
+        // a stash shorter than the tail leans on decoder rings an NVMe entry does not describe: no snapshot
+        const st = &s.f.slot.ced;
+        if (pf.state(s.f).mode == .replay and st.dec != null and st.from > 0 and st.hi - st.from < ced.keep) return null;
         try s.f.sendSess(.prompt, 0);
         if (h.items.len == 0) return null;
         const snap = try s.snapshot();
