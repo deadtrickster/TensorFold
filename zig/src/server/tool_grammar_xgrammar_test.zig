@@ -253,6 +253,76 @@ test "grammar compile through xgrammar: 8,000 optional properties are refused at
     try std.testing.expect(try l.admits(g, "{}"));
 }
 
+
+test "forced tools through xgrammar: local $defs, unanchored pattern search, and optional-before-required properties" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l = try Lib.open(a);
+    defer l.f.close(l.h);
+
+    // #303 + #304 + #305 combined: Pydantic-style $defs, unanchored \S pattern, optional description before required id
+    const pydantic_tools = (try json.parse(a,
+        \\[{"type":"function","function":{"name":"plan","parameters":{"type":"object","properties":{"conclusion":{"type":"string","pattern":"\\S"},"tag":{"type":"string","pattern":"^[a-z]+$"},"steps":{"type":"array","items":{"$ref":"#/$defs/PlanStep"}}},"required":["conclusion","steps"],"$defs":{"PlanStep":{"type":"object","properties":{"description":{"type":"string","pattern":"\\S"},"id":{"type":"integer"}},"required":["id"]}}}}}]
+    )).ok.array;
+
+    for ([_]tool_grammar.Style{ .deepseek, .json }) |st| {
+        const text = try tool_grammar.build(a, st, pydantic_tools, false);
+        var err: [512]u8 = @splat(0);
+        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
+            std.debug.print("compile pydantic {s}: {s}\n", .{ @tagName(st), std.mem.sliceTo(&err, 0) });
+            return error.Grammar;
+        };
+        defer l.f.free(g);
+        if (st == .deepseek) {
+            // Multi-character + multiline string for \S, required id before optional description, optional tag omitted
+            try std.testing.expect(try l.admits(g,
+                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
+                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">Line 1\nLine 2</｜DSML｜ parameter>" ++
+                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1,\"description\":\"first step\"},{\"id\":2}]</｜DSML｜ parameter>" ++
+                    "</｜DSML｜invoke></｜DSML｜function_calls>"
+            ));
+            // Optional tag anchored ^[a-z]+$ accepts lowercase, rejects digits
+            try std.testing.expect(try l.admits(g,
+                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
+                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">ok</｜DSML｜ parameter>" ++
+                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1}]</｜DSML｜ parameter>" ++
+                    "<｜DSML｜ parameter name=\"tag\" string=\"true\">alpha</｜DSML｜ parameter>" ++
+                    "</｜DSML｜invoke></｜DSML｜function_calls>"
+            ));
+            try std.testing.expect(!try l.admits(g,
+                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
+                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">ok</｜DSML｜ parameter>" ++
+                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1}]</｜DSML｜ parameter>" ++
+                    "<｜DSML｜ parameter name=\"tag\" string=\"true\">bad1</｜DSML｜ parameter>" ++
+                    "</｜DSML｜invoke></｜DSML｜function_calls>"
+            ));
+            // Whitespace-only conclusion violates \S
+            try std.testing.expect(!try l.admits(g,
+                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
+                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">   </｜DSML｜ parameter>" ++
+                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1}]</｜DSML｜ parameter>" ++
+                    "</｜DSML｜invoke></｜DSML｜function_calls>"
+            ));
+            // Missing required id in PlanStep is rejected
+            try std.testing.expect(!try l.admits(g,
+                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
+                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">ok</｜DSML｜ parameter>" ++
+                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"description\":\"no id\"}]</｜DSML｜ parameter>" ++
+                    "</｜DSML｜invoke></｜DSML｜function_calls>"
+            ));
+        } else {
+            // .json style hoists $defs to root and enforces the same normalized schema
+            try std.testing.expect(try l.admits(g,
+                "<tool_call>{\"name\":\"plan\",\"arguments\":{\"conclusion\":\"multi char\",\"steps\":[{\"id\":1,\"description\":\"step one\"}]}}</tool_call>"
+            ));
+            try std.testing.expect(!try l.admits(g,
+                "<tool_call>{\"name\":\"plan\",\"arguments\":{\"conclusion\":\"   \",\"steps\":[{\"id\":1}]}}</tool_call>"
+            ));
+        }
+    }
+}
+
 test {
     _ = @import("structural_tag_xgrammar_test.zig");
 }

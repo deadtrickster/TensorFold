@@ -10,6 +10,7 @@ pub const kv_glue = @import("kernels_kv_glue.zig");
 pub const replay = @import("kernels_replay.zig");
 pub const ops = @import("kernels_ops.zig");
 pub const release = @import("kernels_release.zig");
+pub const plain_blas = @import("plain_blas.zig");
 /// sampling.cu (its own module, loaded by the keyed sampler)
 pub const sampling = @import("sampling_kernels.zig");
 
@@ -62,6 +63,12 @@ const Lin2Blob = struct {
 };
 pub const lin2_image: []const u8 = &Lin2Blob.bytes;
 
+/// x3gm_fp8.cu (TF_DSV41_PF_MOE_FP8): optional sm_89+ / sm_121 FP8 QMMA.16832 routed MoE prefill fatbin.
+const X3gmFp8Blob = struct {
+    pub const bytes align(16) = @embedFile("dsv41_fatbin_dsv41_x3gm_fp8").*;
+};
+pub const x3gm_fp8_image: []const u8 = &X3gmFp8Blob.bytes;
+
 /// The release-format images (sm_121a only, zig/build/dsv41_units.zig `release`); empty when the build has none.
 pub const release_images = struct {
     pub const proj: []const u8 = &Blob("dsv41_fatbin_dsv41_rel").bytes;
@@ -92,6 +99,9 @@ pub const Kernels = struct {
     ops: ops.Functions,
     sms: usize,
     rel: ?Release = null,
+    plain_blas: ?*plain_blas.PlainBlas = null,
+    pfd_fp8_scratch: ?*ops.PfdFp8Scratch = null,
+    x3gm_fp8_mod: ?cuda.Module = null,
 
     /// Loads every module and resolves every instance the launches can use.
     pub fn load(ctx: *const cuda.Context) !Kernels {
@@ -100,6 +110,9 @@ pub const Kernels = struct {
         const d = ctx.d;
         var k: Kernels = undefined;
         k.rel = null;
+        k.plain_blas = null;
+        k.pfd_fp8_scratch = null;
+        k.x3gm_fp8_mod = null;
         const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
         var loaded: usize = 0;
@@ -115,13 +128,54 @@ pub const Kernels = struct {
         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
         const m = k.mods;
         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+        try k.ops.resolveEngramFp8(m[11], optin);
         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+        k.pfd_fp8_scratch = try ops.PfdFp8Scratch.create();
+        errdefer if (k.pfd_fp8_scratch) |sc| sc.deinit();
+        try k.loadX3gmFp8(d, optin);
+        errdefer if (k.x3gm_fp8_mod) |*xm| xm.unload();
         try k.loadLin2(d, blk: {
             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
             break :blk lm;
         });
+        k.plain_blas = plain_blas.PlainBlas.init(d) catch |e| blk: {
+            std.log.scoped(.dsv41).warn("plain_blas: cuBLASLt unavailable ({t})", .{e});
+            break :blk null;
+        };
+        if (try @import("sys").environment.read(bool, "TF_DSV41_PF_ROUTER_TC", false)) {
+            if (k.plain_blas != null and k.ops.router_select_logits != null) {
+                k.ops.pf_router_tc = true;
+                std.log.scoped(.dsv41).info("router tc: cuBLASLt BF16->FP32 Tensor Core prefill MoE router enabled (TF_DSV41_PF_ROUTER_TC=1)", .{});
+            } else {
+                std.log.scoped(.dsv41).warn("router tc: TF_DSV41_PF_ROUTER_TC=1 requested but cuBLASLt or tf_dsv41_router_select_logits unavailable; staying on router_gemv", .{});
+            }
+        }
         return k;
+    }
+
+    /// TF_DSV41_PF_MOE_FP8=1: load optional x3gm_fp8 fatbin (sm_89+ / sm_121 FP8 QMMA.16832 routed MoE prefill).
+    pub fn loadX3gmFp8(k: *Kernels, d: *const cuda.Driver, optin: u32) !void {
+        if (!try exl3.gmFp8()) return;
+        const gm_v2 = try @import("sys").environment.value(u8, "TF_DSV41_GM_V2", env("TF_DSV41_GM_V2"), 0);
+        if (gm_v2 == 0) {
+            std.log.scoped(.dsv41).warn("x3gm fp8: TF_DSV41_PF_MOE_FP8=1 requires TF_DSV41_GM_V2 != 0; staying on FP16 x3gm", .{});
+            return;
+        }
+        if (x3gm_fp8_image.len == 0) {
+            std.log.scoped(.dsv41).warn("x3gm fp8: TF_DSV41_PF_MOE_FP8=1 requested but binary was built without dsv41_x3gm_fp8 fatbin; staying on FP16 x3gm", .{});
+            return;
+        }
+        var m = try cuda.Module.load(d, x3gm_fp8_image);
+        errdefer m.unload();
+        try k.exl3.resolveFp8(m, optin);
+        if (k.exl3.gm_fp8 == null) {
+            m.unload();
+            std.log.scoped(.dsv41).warn("x3gm fp8: dynamic shared memory limit ({d} B) too small; staying on FP16 x3gm", .{optin});
+            return;
+        }
+        k.x3gm_fp8_mod = m;
+        std.log.scoped(.dsv41).info("x3gm fp8: native QMMA.16832 routed MoE prefill loaded (TF_DSV41_PF_MOE_FP8=1)", .{});
     }
 
     /// TF_DSV41_LIN2: lin2.cu's module and instances (dense.Ops); refused when the build has no lin2 fatbin.
@@ -168,6 +222,9 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(k: *Kernels) void {
+        if (k.plain_blas) |pb| pb.deinit();
+        if (k.pfd_fp8_scratch) |sc| sc.deinit();
+        if (k.x3gm_fp8_mod) |*xm| xm.unload();
         if (k.rel) |*r| r.unload();
         if (k.dense.lin2) |*l| l.module.unload();
         for (&k.mods) |*m| m.unload();
@@ -180,7 +237,7 @@ pub const Kernels = struct {
 
     /// Attention, top-k, mHC, router, pfdense, Engram gate and L2 launches on one stream.
     pub fn others(k: *const Kernels, s: cuda.Stream) ops.Ops {
-        return .{ .f = &k.ops, .s = s };
+        return .{ .f = &k.ops, .s = s, .pfd_scratch = k.pfd_fp8_scratch, .plain_blas = k.plain_blas };
     }
 
     pub fn kvStore(k: *const Kernels, s: cuda.Stream) kv_glue.Ops {

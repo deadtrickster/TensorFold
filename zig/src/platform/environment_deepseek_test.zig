@@ -55,6 +55,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
         .{ "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", "1" },
         .{ "TF_DSV41_ENGRAM_WAIT_S", "1" },
         .{ "TF_DSV41_GRAPHS_MAX", "1" },
+        .{ "TF_DSV41_PROGRAMS_MAX", "1" },
         .{ "TF_DSV41_GRAPH_BUCKET", "1" },
         .{ "TF_DSV41_GRAPH_BUCKET_GROW", "1" },
         .{ "TF_DSV41_GRAPH_ROWS_MAX", "1" },
@@ -198,6 +199,7 @@ test "DeepSeek runtime: legacy aliases, sets, case and pair grammar retain accep
 }
 
 test "DeepSeek runtime: bounds and tool controls never leak into common startup" {
+    try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_PROGRAMS_MAX", "4294967296"));
     for ([_][2][]const u8{
         .{ "TF_DSV41_MHC_SITE_ROWS", "257" },     .{ "TF_DSV41_PF_TBO_GM_SMS", "7" },
         .{ "TF_DSV41_GRAPH_BUCKET_GROW", "0.5" }, .{ "TF_DSV41_GRAPH_BUCKET_GROW", "17" },

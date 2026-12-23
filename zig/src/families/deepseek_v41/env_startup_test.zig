@@ -278,20 +278,51 @@ test "DeepSeek strict env: context, slots, pool and layers read blank as unset a
     try t.expectError(error.InvalidEnvironment, model.layersEnv(t.allocator));
 }
 
+test "DeepSeek strict env: native CUDA loads the whole vision bias on both ranks for backbone layers only" {
+    const cfg = @import("config.zig").tiny();
+    const a = t.allocator;
+    const header = try @import("host_test.zig").tinyPack(a, &cfg, "", "mtp.0.ffn.gate.bias_vl");
+    defer a.free(header);
+    var pack = @import("pack.zig").Pack.init(a);
+    defer pack.deinit();
+    try pack.addHeader("model.safetensors", header, std.math.maxInt(u32));
+    try t.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_BIAS_VL", "1", 1));
+    defer _ = env.unsetenv("TF_DSV41_BIAS_VL");
+    defer _ = env.unsetenv("TF_DSV41_IMAGES");
+    for ([_]bool{ true, false }) |enabled| {
+        try t.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_IMAGES", if (enabled) "native" else "0", 1));
+        for ([_]u32{ 0, 1 }) |rank| {
+            var pl = try @import("cuda_stage.zig").buildPlan(a, &cfg, &pack, rank, 2, &.{ 1, cfg.layers }, model.Options{}, false);
+            defer pl.deinit();
+            var schema: @import("named.zig").Builder = .{ .gpa = a, .io = t.io, .pack = &pack, .metadata_only = true };
+            defer schema.deinit();
+            try schema.all(&pl, cfg.o_groups);
+            try t.expect(schema.find("L1.moe.bias") != null);
+            const bias = schema.find("L1.moe.bias_vl");
+            try t.expectEqual(enabled, bias != null);
+            if (bias) |got| {
+                try t.expect(got.kind == .f32 and got.rank == 1);
+                try t.expectEqual(@as(usize, cfg.expertsOf(1).count), got.shape[0]);
+            }
+        }
+    }
+}
+
 test "DeepSeek strict env: actual rows-cap reader accepts all existing buckets" {
     const batch = @import("batch.zig");
     const name = "TF_DSV41_ROWS_CAP";
     defer _ = env.unsetenv(name);
     _ = env.unsetenv(name);
     try t.expectEqual(@as(u32, 16), try batch.capFromEnv());
-    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |rows| {
+    for (@import("rowtab.zig").buckets) |rows_u| {
+        const rows: u32 = @intCast(rows_u);
         var buf: [16]u8 = undefined;
         const raw = try std.fmt.bufPrint(&buf, "{d}", .{rows});
         buf[raw.len] = 0;
         _ = env.setenv(name, buf[0..raw.len :0], 1);
         try t.expectEqual(rows, try batch.capFromEnv());
     }
-    for ([_][:0]const u8{ "0", "9", "63", "65", "bad" }) |raw| {
+    for ([_][:0]const u8{ "0", "11", "63", "65", "bad" }) |raw| {
         _ = env.setenv(name, raw, 1);
         try t.expectError(error.InvalidEnvironment, batch.capFromEnv());
     }

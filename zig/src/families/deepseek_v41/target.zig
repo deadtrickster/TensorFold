@@ -11,6 +11,7 @@ const samp = @import("sampling_gpu.zig");
 const branches = @import("draft/branches.zig");
 const pk = @import("serve_knobs.zig");
 const ced = @import("ced.zig");
+const marks = @import("kv").marks;
 const pf = @import("forward_prefill.zig");
 const gg = @import("grammar_gpu.zig");
 const lp = @import("logprob_gpu.zig");
@@ -69,6 +70,63 @@ pub const GpuTarget = struct {
     /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
     replayed: [16]bool = @splat(false),
     replay_runs: u64 = 0,
+    /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+    slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
+    /// Per-slot prompt cache key staged by `setKey` for the next prompt (borrowed until prefill starts).
+    slot_keys: [16][]const u32 = @splat(&.{}),
+    /// Per-slot cut hints staged by `setMarks` for the next prompt (borrowed until prefill returns; 0090).
+    slot_marks: [16]iface.Marks = @splat(.{}),
+    /// TF_DSV41_SESSION_MARKS=1: extra prompt snapshots at the request's message cuts (kv/marks.zig); off: one, as before
+    session_marks: bool = false,
+    /// marks saved (the extra snapshots), for the log line
+    marks_saved: u64 = 0,
+    /// Per-slot prompt in pieces (`begin` to `finish`, `tail` or release): its model rows, session key and vision rows.
+    slot_media: [16]Media = @splat(.{}),
+    /// the slot `begin` last planned marks for (sched_host.zig `began` hands them to the round planner)
+    begun: ?u32 = null,
+
+    const vp = @import("kv").vision_pieces;
+    const VisualRows = @import("vision_cuda.zig").Rows;
+    comptime {
+        std.debug.assert(vp.vbase == @import("image_opts.zig").VBASE);
+    }
+
+    /// A prompt in pieces with images: the rows the model reads (an image row indexes the prompt's one vision row
+    /// table, whatever the piece), the session key (0088: an image's rows by its picture), the vision rows themselves.
+    pub const Media = struct {
+        plan: vp.Plan = .{},
+        /// the stream's images (borrowed: the stream outlives its slot's prompt)
+        images: []const lanes.stream.Image = &.{},
+        /// rank 0's vision row table: uploaded by the first piece that reads it, kept until the prompt is in
+        rows: ?VisualRows = null,
+
+        fn deinit(m: *Media, a: std.mem.Allocator) void {
+            if (m.rows) |*r| r.deinit();
+            m.plan.deinit(a);
+            m.* = .{};
+        }
+    };
+
+    fn clearMedia(t: *GpuTarget, slot: u32) void {
+        if (slot < t.slot_images.len) t.slot_images[slot] = &.{};
+        if (slot >= t.slot_media.len) return;
+        if (t.slot_media[slot].rows) |*r| {
+            if (t.f.vision == @as(?*anyopaque, @ptrCast(r))) t.f.vision = null;
+        }
+        t.slot_media[slot].deinit(t.f.gpa);
+    }
+
+    /// The rows the model reads for the slot's prompt (`ids` with each image's placeholders its vision rows).
+    fn modelOf(t: *const GpuTarget, slot: u32, ids: []const u32) []const u32 {
+        return if (slot < t.slot_media.len) t.slot_media[slot].plan.model orelse ids else ids;
+    }
+
+    /// The slot's vision rows on the forward for rows [start, end): uploaded when a piece first reads one.
+    fn visionFor(t: *GpuTarget, slot: u32, start: u64, end: u64) !void {
+        const m = &t.slot_media[slot];
+        if (m.rows == null and m.plan.reads(start, end)) m.rows = try VisualRows.fromImages(t.f.runner.d, t.f.runner.stream, m.images, t.f.cfg.hidden);
+        if (m.rows) |*r| t.f.vision = r;
+    }
 
     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
@@ -77,7 +135,48 @@ pub const GpuTarget = struct {
         return .{ .ptr = t, .vtable = &vtable };
     }
 
-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt };
+    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks };
+
+    fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+        const t = self_(p);
+        if (slot >= t.slot_images.len) return error.Slots;
+        t.slot_images[slot] = images;
+    }
+
+    fn takeImages(t: *GpuTarget, slot: u32) []const lanes.stream.Image {
+        if (slot >= t.slot_images.len) return &.{};
+        defer t.slot_images[slot] = &.{};
+        return t.slot_images[slot];
+    }
+
+    fn setKey(p: *anyopaque, slot: u32, key: []const u32) anyerror!void {
+        const t = self_(p);
+        if (slot >= t.slot_keys.len) return error.Slots;
+        t.slot_keys[slot] = key;
+    }
+
+    fn setMarks(p: *anyopaque, slot: u32, m: iface.Marks) anyerror!void {
+        const t = self_(p);
+        if (slot >= t.slot_marks.len) return error.Slots;
+        t.slot_marks[slot] = m;
+    }
+
+    fn takeMarks(t: *GpuTarget, slot: u32) iface.Marks {
+        if (slot >= t.slot_marks.len) return .{};
+        defer t.slot_marks[slot] = .{};
+        return t.slot_marks[slot];
+    }
+
+    /// TF_DSV41_SESSION_MARKS: 0 (default) | 1.
+    pub fn sessionMarksEnv() !bool {
+        return @import("sys").environment.read(bool, "TF_DSV41_SESSION_MARKS", false);
+    }
+
+    fn takeKey(t: *GpuTarget, slot: u32) []const u32 {
+        if (slot >= t.slot_keys.len) return &.{};
+        defer t.slot_keys[slot] = &.{};
+        return t.slot_keys[slot];
+    }
 
     fn admit(p: *anyopaque, slot: u32, max_new: u64) void {
         const t = self_(p);
@@ -129,8 +228,22 @@ pub const GpuTarget = struct {
         return if (finish_) finish(p, slot, ids, sampling, draw) else prefill(p, slot, ids, sampling, draw);
     }
 
+    // Only the leader sees the client. Stop between complete Forward operations, never while a
+    // follower is still expecting more rows of the same op_prefill. A poll is not a session cut.
+    fn prefillRange(t: *GpuTarget, ids: []const u32, cancel: ?lanes.stream.CancelCheck) !void {
+        const st = pf.state(t.f);
+        if (cancel == null or st.mode != .replay) return t.f.prefill(ids);
+        const rows: usize = if (st.k4) pf.K4.rows else @intCast(t.f.opts.prefill_rows);
+        var pass = @import("whole_prefill.zig").Pass.init(ids, rows, t.f.opts.pf_tbo, cancel.?);
+        while (try pass.next()) |part| {
+            if (part.ahead.len > 0) try t.f.prefillAhead(part.ahead);
+            try t.f.prefill(part.ids);
+        }
+    }
+
     fn prefill(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
         const t = self_(p);
+        const hints = t.takeMarks(slot);
         const bits = t.takeFirst(slot);
         if (!available(p, slot)) return error.SlotUnavailable;
         if (t.rows) |b| try b.beginPrefill(slot) else if (slot != 0) return error.Slots;
@@ -151,33 +264,96 @@ pub const GpuTarget = struct {
         if (slot < t.max_new.len) t.max_new[slot] = null;
         // a failed prompt leaves the slot empty on every rank, its pages and reservation back
         errdefer if (t.sessions != null) t.abandon(slot);
-        const at: usize = if (t.sessions) |ss| blk: {
-            const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
+        const imgs = t.takeImages(slot);
+        const prompt_key = t.takeKey(slot);
+        var vid_ids_owned: ?[]u32 = null;
+        defer if (vid_ids_owned) |b| t.f.gpa.free(b);
+        var vrows: ?@import("vision_cuda.zig").Rows = null;
+        defer {
+            if (vrows) |*vr| {
+                t.f.vision = null;
+                vr.deinit();
+            }
+        }
+        const eff_ids: []const u32 = if (imgs.len > 0) blk: {
+            vid_ids_owned = try vp.modelIds(t.f.gpa, ids, imgs);
+            vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
+            t.f.vision = &vrows.?;
+            break :blk vid_ids_owned.?;
+        } else ids;
+        const text_end: usize = if (imgs.len > 0) blk: {
+            var m: usize = eff_ids.len;
+            for (imgs) |im| m = @min(m, @as(usize, im.at));
+            break :blk m;
+        } else eff_ids.len;
+        // Image prompts keep pictures apart by their content key: only a prompt whose key names the same
+        // pictures at the same rows may resume. Without a full-length key, fall back to the pure-text
+        // prefix strictly before the first image (0076).
+        var sess_key_owned: ?[]u32 = null;
+        defer if (sess_key_owned) |k| t.f.gpa.free(k);
+        const served = t.own_prefill and t.prompt_tail == .verify;
+        if (t.sessions != null and imgs.len > 0 and prompt_key.len == ids.len and served) {
+            sess_key_owned = try vp.sessKey(t.f.gpa, prompt_key);
+        }
+        const sess_key: ?[]const u32 = sess_key_owned;
+        if (t.sessions) |ss| try ss.setKey(sess_key);
+        const text_fallback = imgs.len > 0 and sess_key == null;
+        // the images' rows: no resume and no snapshot ends strictly inside one (kv/vision_pieces.zig `insideOf`)
+        const spans = try vp.spansOf(t.f.gpa, imgs, ids.len);
+        defer t.f.gpa.free(spans);
+        const can_sess = t.sessions != null and (!text_fallback or text_end >= ced.session_min);
+        const at: usize = if (can_sess) blk: {
+            const probe: []const u32 = if (sess_key) |k| k else if (text_fallback) eff_ids[0..text_end] else eff_ids;
+            const extra: u64 = if (text_fallback) @intCast(eff_ids.len - text_end) else 0;
+            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, spans, (max_new orelse 0) + extra);
             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
-            break :blk @intCast(r.at);
+            break :blk @intCast(if (text_fallback) @min(r.at, text_end) else r.at);
         } else 0;
         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
-        const rest = ids[at..];
+        const rest = eff_ids[at..];
         if (t.own_prefill and t.prompt_tail == .verify) {
             // the rows before the last token prefill; the last token is the pending row of the first verify window
             const sp = pk.promptSplit(rest.len, .verify);
             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
-            // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
-            const save_at: ?u64 = if (t.sessions != null) ced.savePoint(ids.len, at) else null;
-            if (save_at) |s_at| {
+            // sessions: plan the prompt's replay snapshot(s) via the shared pure whole-prefill helper
+            // (ced.savePoint + optional TF_DSV41_SESSION_MARKS + pre-image cut for content-keyed image prompts)
+            var cut_buf: [marks.max_cuts]u64 = undefined;
+            const planned = vp.Plan.planWholePrefillCuts(
+                t.sessions != null,
+                t.session_marks,
+                imgs.len > 0,
+                text_fallback,
+                eff_ids.len,
+                at,
+                at + sp.prefill,
+                text_end,
+                spans,
+                .{ .starts = hints.starts, .shared = hints.shared },
+                .{ .grid = ced.grid, .min = ced.session_min },
+                &cut_buf,
+            );
+            const moved_cuts = cut_buf[0..planned.kept];
+            var from: usize = at;
+            for (moved_cuts) |s_at| {
                 const cut: usize = @intCast(s_at);
-                try t.f.prefill(ids[at..cut]);
+                if (cut < from or cut > at + sp.prefill) return error.BadMark;
+                try t.prefillRange(eff_ids[from..cut], hints.cancel);
                 // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
                 if (pf.state(t.f).mode == .full) try t.handTaps(slot);
                 _ = try t.sessions.?.savePrompt();
-                try t.f.prefill(ids[cut .. at + sp.prefill]);
-            } else try t.f.prefill(rest[0..sp.prefill]);
+                from = cut;
+            }
+            try t.prefillRange(eff_ids[from .. at + sp.prefill], hints.cancel);
+            const marked = moved_cuts.len - @intFromBool(planned.saved_final);
+            t.marks_saved += marked;
+            if (!quiet and marked > 0) std.log.scoped(.dsv41).info("sessions: slot {d} prompt {d} resumed {d}, snapshots at {any} ({d} marks so far)", .{ slot, eff_ids.len, at, moved_cuts, t.marks_saved });
             // the decoder replay over the prompt's tail (full mode: nothing)
             try t.f.finishPrompt();
+            if (vrows != null) t.f.vision = null;
             try t.handTaps(slot);
             var one: [1]u32 = undefined;
             var out = [_][]u32{&one};
-            try window(p, &.{.{ .slot = slot, .start = ids.len - sp.window, .tokens = ids[ids.len - sp.window ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
+            try window(p, &.{.{ .slot = slot, .start = eff_ids.len - sp.window, .tokens = eff_ids[eff_ids.len - sp.window ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
             return one[0];
         }
         if (t.own_prefill) {
@@ -232,40 +408,83 @@ pub const GpuTarget = struct {
         _ = t.takeReplayed(slot); // a batched replay of a request that never finished is not this one's
         const planned = t.admission;
         t.admission = null;
+        t.begun = null;
         try t.onSlot(slot);
         t.tree.clear();
         const max_new: ?u64 = if (slot < t.max_new.len) t.max_new[slot] else null;
         if (slot < t.max_new.len) t.max_new[slot] = null;
         errdefer if (t.sessions != null) t.abandon(slot);
         pf.state(t.f).taps_rows = 0;
+        // the prompt's images and cache key (lanes.begin stages both): its model rows and session identity until
+        // `finish`, the same in every piece and in sched_host's lookup (kv/vision_pieces.zig)
+        const imgs = t.takeImages(slot);
+        const request_key = t.takeKey(slot);
+        const hints = t.takeMarks(slot);
+        const media = &t.slot_media[slot];
+        t.clearMedia(slot);
+        media.* = .{ .images = imgs, .plan = try vp.Plan.init(t.f.gpa, ids, imgs, request_key, .{ .sessions = t.sessions != null }) };
+        errdefer t.clearMedia(slot);
         const ss = t.sessions orelse return .{};
+        // an image's rows commit as its picture's key words on every rank (the admission carries them to the followers);
+        // no key: the committed ids are the key, and an image prompt resumes and keeps only its text before the image
+        try ss.setKey(media.plan.key);
+        const probe = media.plan.probe(ids);
         if (planned) |a| {
-            const r = try ss.resumePlanned(ids, a.need, a.hit, a.spills, a.miss);
-            if (r.damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
-            return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
+            // the planner looked up this probe (sched_host.lookFn); a hit past it (another prompt) or ending strictly
+            // inside one of this prompt's images (vision_pieces.findOutside) restores nothing
+            const fits = if (a.hit) |h| h.pos < probe.len and media.plan.inside(h.pos) == null else true;
+            const r = try ss.resumePlanned(probe, a.need, if (fits) a.hit else null, a.spills, a.miss);
+            const damaged = r.damaged or !fits;
+            if (damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
+            t.markPieces(slot, ids.len, if (damaged) 0 else r.at, hints);
+            return .{ .at = r.at, .damaged = damaged, .miss = r.miss };
         }
         const before = ss.stats.damaged;
-        const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
-        return .{ .at = r.at, .damaged = ss.stats.damaged != before, .miss = r.miss };
+        const r = try @import("request_admission.zig").resumeRequest(ss, probe, media.plan.spans, (max_new orelse 0) + (ids.len - probe.len));
+        const damaged = ss.stats.damaged != before;
+        t.markPieces(slot, ids.len, if (damaged) 0 else r.at, hints);
+        return .{ .at = r.at, .damaged = damaged, .miss = r.miss };
     }
 
-    fn piece(p: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+    /// TF_DSV41_SESSION_MARKS in pieces: the prompt's mark rows (0090's cuts; `piece` snapshots there). Off: only
+    /// the planner's save moved before an image it falls inside (`Plan.setFinal`), else none.
+    fn markPieces(t: *GpuTarget, slot: u32, n: usize, at: u64, hints: iface.Marks) void {
+        const plan = &t.slot_media[slot].plan;
+        plan.n_cuts = 0;
+        if (t.sessions == null) return;
+        if (t.session_marks)
+            plan.setMarks(n, at, ced.savePoint(n, at), .{ .starts = hints.starts, .shared = hints.shared }, .{})
+        else
+            plan.setFinal(at, ced.savePoint(n, at), .{});
+        t.begun = slot;
+    }
+
+    /// The mark rows of the prompt `begin` just planned (once; none without marks): the round planner ends its
+    /// pieces at them (kv/sched.zig `setCuts`), so a marked piece returns to the scheduler after its snapshot.
+    pub fn takeBegunCuts(t: *GpuTarget) []const u64 {
+        const slot = t.begun orelse return &.{};
+        t.begun = null;
+        const plan = &t.slot_media[slot].plan;
+        return plan.cuts[0..plan.n_cuts];
+    }
+
+    fn piece(p: *anyopaque, slot: u32, raw_ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
         const t = self_(p);
         try t.onSlot(slot);
+        const plan = &t.slot_media[slot].plan;
+        const ids = t.modelOf(slot, raw_ids);
         if (start == end and save) {
             // a leaving prompt's finished rows kept as they stand (the lane host: its client left mid-prompt)
             if (t.f.slot.pos != start or start < ced.session_min or end + 1 > ids.len) return error.NotAChain;
-            if (t.sessions) |ss| _ = try ss.savePrompt();
+            if (t.sessions) |ss| if (plan.keeps(start)) {
+                _ = try ss.savePrompt();
+            };
             return;
         }
+        if (start == end) return;
         if (t.f.slot.pos != start or start >= end or end + 1 > ids.len) return error.NotAChain;
-        // the next round's piece of this prompt read ahead behind this one, up to the prompt's last token
-        const last = ids.len - 1;
-        if (end < last) try t.f.prefillAhead(ids[end..@min(last, end + (end - start))]);
-        t.f.prefill(ids[start..end]) catch |err| {
-            if (err == error.PoolExhausted) t.abandon(slot);
-            return err;
-        };
+        try t.visionFor(slot, start, end);
+        defer t.f.vision = null;
         const End = struct {
             target: *GpuTarget,
             slot: u32,
@@ -276,20 +495,60 @@ pub const GpuTarget = struct {
                 try e.target.handTaps(e.slot);
             }
         };
-        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, save and end >= ced.session_min) catch |err| {
+        const last = ids.len - 1;
+        const full = pf.state(t.f).mode == .full;
+        // TF_DSV41_SESSION_MARKS: the piece stops at each mark inside it for a snapshot, as a piece ending there would
+        // (rows by `plan.key`, so a mark past an image holds its picture's words; without a key none passes the image)
+        const cuts = plan.cutsIn(start, end);
+        var from: u64 = start;
+        for (cuts) |c| {
+            if (c == end) break; // the piece's own end: its snapshot below
+            if (c < ced.session_min or !plan.keeps(c)) return error.BadMark;
+            try t.f.prefillAhead(ids[c..@min(last, c + (c - from))]);
+            t.f.prefill(ids[from..c]) catch |err| {
+                if (err == error.PoolExhausted) t.abandon(slot);
+                return err;
+            };
+            @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, full, true) catch |err| {
+                if (err == error.PoolExhausted) t.abandon(slot);
+                return err;
+            };
+            t.noteMark(slot, c);
+            from = c;
+        }
+        const at_mark = cuts.len > 0 and cuts[cuts.len - 1] == end;
+        // the next round's piece of this prompt read ahead behind this one, up to the prompt's last token
+        if (end < last) try t.f.prefillAhead(ids[end..@min(last, end + (end - from))]);
+        t.f.prefill(ids[from..end]) catch |err| {
             if (err == error.PoolExhausted) t.abandon(slot);
             return err;
         };
+        const keep_end = (save or at_mark) and end >= ced.session_min and plan.keeps(end);
+        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, full, keep_end) catch |err| {
+            if (err == error.PoolExhausted) t.abandon(slot);
+            return err;
+        };
+        if (at_mark and !save and keep_end) t.noteMark(slot, end);
     }
 
-    fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+    /// A mark's snapshot in pieces, counted with the whole prefill's (the log line at the first and every 64th).
+    fn noteMark(t: *GpuTarget, slot: u32, at: u64) void {
+        t.marks_saved += 1;
+        if (!quiet and (t.marks_saved == 1 or t.marks_saved % 64 == 0)) std.log.scoped(.dsv41).info("sessions: slot {d} prompt piece snapshot at mark {d} ({d} marks so far)", .{ slot, at, t.marks_saved });
+    }
+
+    fn finish(p: *anyopaque, slot: u32, raw_ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
         const t = self_(p);
         const bits = t.takeFirst(slot);
+        defer t.clearMedia(slot);
         try t.onSlot(slot);
+        const ids = t.modelOf(slot, raw_ids);
         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
-            // the decoder replay over the prompt's tail, its taps the drafter's context
+            // the decoder replay over the prompt's tail, its taps the drafter's context (the vision rows on, as `prefill`)
             pf.state(t.f).taps_rows = 0;
+            if (t.slot_media[slot].rows) |*r| t.f.vision = r;
+            defer t.f.vision = null;
             try t.f.finishPrompt();
             try t.handTaps(slot);
         }
@@ -302,11 +561,18 @@ pub const GpuTarget = struct {
     /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
         const t = self_(p);
-        if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+        // a piece through a mark (TF_DSV41_SESSION_MARKS) stops there for its snapshot: one piece at a time. The
+        // round planner ends pieces at marks (kv/sched.zig `setCuts`), so this holds only for a planner without them
+        const marked = for (list) |q| {
+            if (q.slot < t.slot_media.len and (t.slot_media[q.slot].plan.crosses(q.start, q.end) or t.slot_media[q.slot].plan.reads(q.start, q.end))) break true;
+        } else false;
+        if (!marked and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
             var segs: [16]pf.MultiSeg = undefined;
             for (list, segs[0..list.len]) |q, *seg| {
-                if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
-                seg.* = .{ .slot = q.slot, .start = q.start, .ids = q.ids[q.start..q.end] };
+                // an image prompt's model rows: a segment with image rows is not runnable (image_opts.textOnly)
+                const ids = t.modelOf(q.slot, q.ids);
+                if (q.start >= q.end or q.end + 1 > ids.len) return error.NotAChain;
+                seg.* = .{ .slot = q.slot, .start = q.start, .ids = ids[q.start..q.end] };
             }
             if (try pf.runnable(t.f, segs[0..list.len])) {
                 try t.onSlot(list[0].slot); // the slots' pending windows kept (every rank), as each `piece` does
@@ -314,10 +580,16 @@ pub const GpuTarget = struct {
                 t.piece_runs += 1;
                 if (t.piece_runs == 1 or t.piece_runs % 256 == 0) std.log.scoped(.dsv41).info("piece runs: {d} (this one {d} segments in one run)", .{ t.piece_runs, list.len });
                 // the session save after the round's prefill, a piece at a time
-                for (list) |q| if (q.save and q.end >= ced.session_min) if (t.sessions) |ss| {
+                // (a piece ending at a mark snapshots as one ending at the save point)
+                for (list) |q| {
+                    const plan = &t.slot_media[q.slot].plan;
+                    const at_mark = plan.markAt(q.end);
+                    if (!(q.save or at_mark) or q.end < ced.session_min or !plan.keeps(q.end)) continue;
+                    const ss = t.sessions orelse continue;
                     try t.onSlot(q.slot);
                     _ = try ss.savePrompt();
-                };
+                    if (at_mark and !q.save) t.noteMark(q.slot, q.end);
+                }
                 return;
             }
         }
@@ -345,11 +617,14 @@ pub const GpuTarget = struct {
         _ = draw;
         const t = self_(p);
         _ = t.takeFirst(slot); // the first token comes from the round's window, its bits the lane core's
+        defer t.clearMedia(slot);
         try t.onSlot(slot);
         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
         _ = try t.keyedOf(sampling); // refused here as `finish` would, not in the round
         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
             pf.state(t.f).taps_rows = 0;
+            if (t.slot_media[slot].rows) |*r| t.f.vision = r;
+            defer t.f.vision = null;
             try t.f.finishPrompt();
             try t.handTaps(slot);
         }
@@ -442,11 +717,14 @@ pub const GpuTarget = struct {
         var segs: [16]pf.MultiSeg = undefined;
         var n: usize = 0;
         for (list) |q| {
-            if (q.ids.len < 2 or n == segs.len) continue;
-            const end: u64 = q.ids.len - 1;
+            // an image prompt's model rows: a tail with image rows is not runnable (checked independently of f.images)
+            const ids = t.modelOf(q.slot, q.ids);
+            if (ids.len < 2 or n == segs.len) continue;
+            const end: u64 = ids.len - 1;
             const tl = ced.tailOf(end);
             if (tl.m <= 32) continue;
-            segs[n] = .{ .slot = q.slot, .start = tl.r0, .ids = q.ids[tl.r0..end] };
+            if (q.slot < t.slot_media.len and t.slot_media[q.slot].plan.reads(tl.r0, end)) continue;
+            segs[n] = .{ .slot = q.slot, .start = tl.r0, .ids = ids[tl.r0..end] };
             n += 1;
         }
         if (n < 2 or !try pf.replayRunnable(t.f, segs[0..n])) return;
@@ -555,6 +833,7 @@ pub const GpuTarget = struct {
         return slot < t.releasing.len and !t.releasing[slot];
     }
     fn completeRelease(t: *GpuTarget, slot: u32) !void {
+        t.clearMedia(slot);
         if (t.abandoning[slot]) try t.empty(slot) else try t.releaseNow(slot);
         t.releasing[slot] = false;
         t.abandoning[slot] = false;

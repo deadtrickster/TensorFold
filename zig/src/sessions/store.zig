@@ -427,6 +427,19 @@ pub const Store = struct {
         s.stats.drops += 1;
     }
 
+    /// Removes this rank's copy of a failed restore's logical entry without touching an unrelated divergent id.
+    pub fn forgetDamaged(s: *Store, id: u32, want: ?@import("restore.zig").Want) !void {
+        var gone: ?u32 = null;
+        if (want) |w| {
+            if (s.index.has(id) and s.index.holds(id, w.pos, w.key)) gone = id else if (s.index.lookup(w.key)) |lid| {
+                if (s.index.holds(lid, w.pos, w.key)) gone = lid;
+            }
+        } else if (s.index.has(id) and s.index.get(id).live) gone = id;
+        const tid = gone orelse return;
+        if (s.index.get(tid).ram) try s.drop(tid);
+        if (s.index.get(tid).live) try s.forget(tid);
+    }
+
     /// Lets go of a RAM entry: dropped when covered, parked if the tier takes it, else dropped; returns a started park.
     pub fn evict(s: *Store, id: u32) !?*Job {
         const e = s.index.get(id);
@@ -477,7 +490,10 @@ pub const Store = struct {
     const Chat = struct { leaf: u32, recency: u64 };
 
     fn chatLess(_: void, a: Chat, b: Chat) bool {
-        return a.recency < b.recency or (a.recency == b.recency and a.leaf < b.leaf);
+        // A shared prefix can give several chats the same recency. enforce
+        // visits leaves oldest first and std.mem.sort is stable, so preserve
+        // that order on a tie. A reused entry id says nothing about age.
+        return a.recency < b.recency;
     }
 
     /// A chat is live while a slot maps its leaf's first page.

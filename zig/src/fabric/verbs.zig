@@ -53,6 +53,12 @@ const GidEx = *const fn (ctx: Ctx, port: u32, index: u32, entry: *abi.GidEntry, 
 const InOrder = *const fn (qp: *abi.Qp, op: c_int, flags: u32) callconv(.c) c_int;
 /// ibv_query_qp: the QP's state as the device holds it (not every library exports it; used only when present).
 pub const QueryQp = *const fn (qp: *abi.Qp, attr: *abi.QpAttr, mask: c_int, init: *abi.QpInitAttr) callconv(.c) c_int;
+pub const QpToQpEx = *const fn (qp: *abi.Qp) callconv(.c) ?*abi.QpEx;
+const AllocTdFn = *const fn (ctx: Ctx, attr: *abi.TdInitAttr) callconv(.c) ?*abi.Td;
+const DeallocTdFn = *const fn (td: *abi.Td) callconv(.c) c_int;
+const AllocParentDomainFn = *const fn (ctx: Ctx, attr: *abi.ParentDomainInitAttr) callconv(.c) ?*abi.Pd;
+const CreateCqExFn = *const fn (ctx: Ctx, attr: *abi.CqInitAttrEx) callconv(.c) ?*abi.CqEx;
+const CreateQpExFn = *const fn (ctx: Ctx, attr: *abi.QpInitAttrEx) callconv(.c) ?*abi.Qp;
 
 pub const Verbs = struct {
     lib: platform.DynLib,
@@ -60,6 +66,7 @@ pub const Verbs = struct {
     gid_ex: ?GidEx = null,
     in_order: ?InOrder = null,
     query_qp: ?QueryQp = null,
+    qp_to_qp_ex: ?QpToQpEx = null,
 
     pub fn open(path: ?[:0]const u8) Error!Verbs {
         var lib = platform.DynLib.openZ((path orelse default_path).ptr) catch return platform.optional_libraries.unavailable(.verbs);
@@ -73,7 +80,39 @@ pub const Verbs = struct {
         v.gid_ex = v.lib.lookup(GidEx, "_ibv_query_gid_ex");
         v.in_order = v.lib.lookup(InOrder, "ibv_query_qp_data_in_order");
         v.query_qp = v.lib.lookup(QueryQp, "ibv_query_qp");
+        v.qp_to_qp_ex = v.lib.lookup(QpToQpEx, "ibv_qp_to_qp_ex");
         return v;
+    }
+
+    pub fn allocTd(_: *const Verbs, ctx: Ctx, attr: *abi.TdInitAttr) ?*abi.Td {
+        const f = abi.verbsCtxOp(AllocTdFn, ctx, abi.ctx_off.alloc_td) orelse return null;
+        return f(ctx, attr);
+    }
+
+    pub fn deallocTd(_: *const Verbs, ctx: Ctx, td: *abi.Td) c_int {
+        const f = abi.verbsCtxOp(DeallocTdFn, ctx, abi.ctx_off.dealloc_td) orelse return -1;
+        return f(td);
+    }
+
+    pub fn allocParentDomain(_: *const Verbs, ctx: Ctx, attr: *abi.ParentDomainInitAttr) ?*abi.Pd {
+        const f = abi.verbsCtxOp(AllocParentDomainFn, ctx, abi.ctx_off.alloc_parent_domain) orelse return null;
+        return f(ctx, attr);
+    }
+
+    pub fn createCqEx(_: *const Verbs, ctx: Ctx, attr: *abi.CqInitAttrEx) ?*abi.Cq {
+        const f = abi.verbsCtxOp(CreateCqExFn, ctx, abi.ctx_off.create_cq_ex) orelse return null;
+        const cq_ex = f(ctx, attr) orelse return null;
+        return @ptrCast(cq_ex);
+    }
+
+    pub fn createQpEx(_: *const Verbs, ctx: Ctx, attr: *abi.QpInitAttrEx) ?*abi.Qp {
+        const f = abi.verbsCtxOp(CreateQpExFn, ctx, abi.ctx_off.create_qp_ex) orelse return null;
+        return f(ctx, attr);
+    }
+
+    pub fn qpToQpEx(v: *const Verbs, qp: *abi.Qp) ?*abi.QpEx {
+        const f = v.qp_to_qp_ex orelse return null;
+        return f(qp);
     }
 
     pub fn close(v: *Verbs) void {

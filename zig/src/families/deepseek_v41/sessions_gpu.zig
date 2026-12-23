@@ -94,6 +94,9 @@ pub const Sessions = struct {
     bounded_bytes: u64,
     /// each slot's committed ids (prefill and kept windows append): a saved entry's ids
     hist: []std.ArrayList(i32),
+    /// each slot's prompt key words (empty: the committed ids are the key; an image prompt's
+    /// rows are keyed by the pictures' content so two different pictures never share a state)
+    keys: []std.ArrayList(u32),
     /// each slot's drafter context start (0 after a reset, pos - n after restoring n rows), for the measure
     ds_valid: []u64,
     measure: kv.sess.Measure,
@@ -115,11 +118,13 @@ pub const Sessions = struct {
         if (kx.slots.len != shape.slots) return error.SlotRange;
         const s = try gpa.create(Sessions);
         errdefer gpa.destroy(s);
-        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa) };
+        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .keys = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa) };
         errdefer s.names.deinit();
         const na = s.names.allocator();
         s.hist = try na.alloc(std.ArrayList(i32), shape.slots);
         @memset(s.hist, .empty);
+        s.keys = try na.alloc(std.ArrayList(u32), shape.slots);
+        @memset(s.keys, .empty);
         s.ds_valid = try na.alloc(u64, shape.slots);
         @memset(s.ds_valid, 0);
         // the bounded roles in a fixed order (both ranks); in row mode a slot's bytes are the plan's / S
@@ -182,7 +187,7 @@ pub const Sessions = struct {
             h.update(std.mem.asBytes(&[_]u32{ kx.world, kx.rank, kx.pool.page }));
             const checkpoint = shape.checkpoint orelse return error.MissingCheckpointIdentity;
             const identity = @import("session_identity.zig");
-            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks });
+            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks, .images = f.images, .image_bias = f.image_bias });
             identity.bind(&h, checkpoint, layers, s.pieces, &semantics);
             var full: [32]u8 = undefined;
             h.final(&full);
@@ -233,15 +238,21 @@ pub const Sessions = struct {
         _ = try s.restoreAs(id, want, if (ids.len > 0) p else null);
     }
 
-    /// A follower: the leader's admission (forward.zig op_sess_admit: [op, need, n, spilled ids...]).
+    /// A follower: the leader's admission (forward.zig op_sess_admit: [op, need, n, key_len, key..., spilled ids...]).
     fn admitFn(ptr: *anyopaque, msg: []const i64) anyerror!void {
         const s: *Sessions = @ptrCast(@alignCast(ptr));
-        if (msg.len < 3) return error.BadPlan;
+        if (msg.len < 4 or msg[1] < 0 or msg[2] < 0 or msg[3] < 0) return error.BadPlan;
         const n: usize = @intCast(msg[2]);
-        if (msg.len != 3 + n) return error.BadPlan;
+        const kn: usize = @intCast(msg[3]);
+        if (kn > msg.len or n > msg.len or msg.len != 4 + kn + n) return error.BadPlan;
+        if (msg[1] > std.math.maxInt(u32)) return error.BadPlan;
+        try s.setKeyMsg(msg[4 .. 4 + kn]);
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(s.gpa);
-        for (msg[3..]) |x| try ids.append(s.gpa, @intCast(x));
+        for (msg[4 + kn ..]) |x| {
+            if (x < 0 or x > std.math.maxInt(u32)) return error.BadPlan;
+            try ids.append(s.gpa, @intCast(x));
+        }
         try s.applyAdmit(@intCast(msg[1]), ids.items);
     }
 
@@ -260,6 +271,7 @@ pub const Sessions = struct {
         s.store.deinit();
         if (s.disk) |d| d.close();
         for (s.hist) |*h| h.deinit(s.gpa);
+        for (s.keys) |*k| k.deinit(s.gpa);
         s.names.deinit();
         s.gpa.destroy(s);
     }
@@ -275,10 +287,37 @@ pub const Sessions = struct {
         if (ss.active != s.cur()) return error.SlotNotActive;
     }
 
+    /// The active slot's prompt key words (empty: the committed ids are the key). One copy per slot.
+    pub fn setKey(s: *Sessions, key: ?[]const u32) !void {
+        const k = &s.keys[s.cur()];
+        k.clearRetainingCapacity();
+        const src = key orelse return;
+        try k.ensureUnusedCapacity(s.gpa, src.len);
+        for (src) |w| {
+            if (w > std.math.maxInt(i32)) return error.BadToken;
+            k.appendAssumeCapacity(@intCast(w));
+        }
+    }
+
+    /// A follower's key words from the leader's admission message.
+    fn setKeyMsg(s: *Sessions, words: []const i64) !void {
+        const k = &s.keys[s.cur()];
+        k.clearRetainingCapacity();
+        try k.ensureUnusedCapacity(s.gpa, words.len);
+        for (words) |x| {
+            if (x < 0 or x > std.math.maxInt(i32)) return error.BadToken;
+            k.appendAssumeCapacity(@intCast(x));
+        }
+    }
+
     /// Slot `slot` committed `ids` (prefill segments and kept windows on the active slot; row windows by slot).
+    /// Rows inside the active prompt key commit as its key words; rows past it as their ids.
     pub fn commitAt(s: *Sessions, slot: u32, ids: []const u32) !void {
         try s.reserveAt(slot, ids);
-        for (ids) |t| s.hist[slot].appendAssumeCapacity(@intCast(t));
+        const h = &s.hist[slot];
+        const base = h.items.len;
+        const key = s.keys[slot].items;
+        for (ids, 0..) |t, i| s.hist[slot].appendAssumeCapacity(@intCast(kv.vision_pieces.commitWord(key, base + i, t)));
     }
 
     pub fn reserveAt(s: *Sessions, slot: u32, ids: []const u32) !void {
@@ -415,21 +454,23 @@ pub const Sessions = struct {
         try s.kx.release();
         s.f.slot = .{};
         s.hist[s.cur()].clearRetainingCapacity();
+        s.keys[s.cur()].clearRetainingCapacity();
         s.ds_valid[s.cur()] = 0;
     }
 
     /// Admits the request, then restores the longest entry strictly prefixing `prompt`; its position (0: none).
     pub fn resume_(s: *Sessions, prompt: []const u32, max_new: ?u64) !u64 {
         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
-        return (try @import("request_admission.zig").resumeRequest(s, prompt, max_new orelse 0)).at;
+        return (try @import("request_admission.zig").resumeRequest(s, prompt, &.{}, max_new orelse 0)).at;
     }
 
-    /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill), null: none.
-    pub fn find(s: *Sessions, prompt: []const u32) !?sessions.store.Hit {
+    /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill) and ends outside every
+    /// image of `spans` (the prompt's, kv/vision_pieces.zig `findOutside`), null: none.
+    pub fn find(s: *Sessions, prompt: []const u32, spans: []const [2]u64) !?sessions.store.Hit {
         const ids = try s.gpa.alloc(i32, prompt.len);
         defer s.gpa.free(ids);
         for (ids, prompt) |*d, t| d.* = @intCast(t);
-        const h = (try s.store.find(s.tag(), ids)) orelse return null;
+        const h = (try kv.vision_pieces.findOutside(&s.store, s.tag(), ids, spans)) orelse return null;
         return if (h.pos >= prompt.len) null else h;
     }
 
@@ -444,7 +485,7 @@ pub const Sessions = struct {
     pub fn resumePlanned(s: *Sessions, prompt: []const u32, need: u32, hit: ?sessions.store.Hit, spills: []const u32, miss: sessions.store.Miss) !Resumed {
         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
         s.stats.admits += 1;
-        try s.f.sendSessAdmit(need, spills);
+        try s.f.sendSessAdmit(need, spills, s.keys[s.cur()].items);
         try s.applyAdmit(need, spills);
         s.ds_valid[s.cur()] = 0;
         var r = try s.resumeHit(prompt, hit);
@@ -490,10 +531,7 @@ pub const Sessions = struct {
             s.hist[s.cur()].clearRetainingCapacity();
             s.ds_valid[s.cur()] = 0;
             // a cache miss from here: the entry out of RAM and its file deleted, on every rank alike
-            if (s.store.index.has(id)) {
-                if (s.store.entry(id).ram) try s.store.drop(id);
-                if (s.store.entry(id).live) try s.store.forget(id);
-            }
+            try s.store.forgetDamaged(id, want);
             s.stats.damaged += 1;
             if (!quiet) std.log.scoped(.dsv41).warn("sessions: slot {d}: the entry of {d} tokens did not come back; its prompt prefills from 0", .{ s.cur(), pos });
             return false;

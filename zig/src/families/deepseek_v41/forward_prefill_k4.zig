@@ -122,6 +122,8 @@ pub const K4 = struct {
     ready: bool = false,
     bytes: u64 = 0,
     allocs: u64 = 0,
+    reuses: u64 = 0,
+    kept: bool = false,
     releases: u64 = 0,
     /// the exchange send buffer and Engram rows while a 4K segment runs; the forward's own are never regrown
     send: ?cuda.DeviceBuffer = null,
@@ -200,11 +202,14 @@ pub fn k4Acquire(f: *Forward) !void {
     const total = planBytes(&pl);
     // the room was agreed first (wsAgreed): every rank fits the workspace above the hard floor
     const t0 = nowMs();
+    const reused = ws.buf != null and ws.kept;
     if (ws.buf != null) try f.runner.stream.synchronize();
     if (ws.buf == null) {
         ws.buf = try cuda.DeviceBuffer.alloc(f.runner.d, @max(total, 256));
         ws.bytes = total;
         ws.allocs += 1;
+    } else if (reused) {
+        ws.reuses += 1;
     }
     const b = ws.buf.?;
     errdefer for (pl.sizes.keys()) |k| {
@@ -219,8 +224,13 @@ pub fn k4Acquire(f: *Forward) !void {
     }
     try f.runner.stream.synchronize();
     ws.ready = true;
+    ws.kept = false;
     const ms = nowMs() - t0;
-    if (ws.allocs <= 4 or ws.allocs % 64 == 0) log.info("prefill 4K: rank {d}: workspace {d} MiB allocated and zeroed in {d:.1} ms (prompt {d}), held while the prompt prefills", .{ f.comm.rank(), total >> 20, ms, ws.allocs });
+    if (reused) {
+        if (ws.reuses <= 4 or ws.reuses % 64 == 0) log.info("prefill 4K: rank {d}: workspace {d} MiB reused and zeroed in {d:.1} ms (reuse {d})", .{ f.comm.rank(), total >> 20, ms, ws.reuses });
+    } else if (ws.allocs <= 4 or ws.allocs % 64 == 0) {
+        log.info("prefill 4K: rank {d}: workspace {d} MiB allocated and zeroed in {d:.1} ms (prompt {d}), held while the prompt prefills", .{ f.comm.rank(), total >> 20, ms, ws.allocs });
+    }
 }
 
 pub fn nowMs() f64 {
@@ -239,11 +249,27 @@ pub fn hardFloorGiB() !f64 {
     return @import("kv").budget.hardFloorGiB();
 }
 
+fn wsKeepEnabled() !bool {
+    return @import("sys").environment.read(bool, "TF_DSV41_PF_WS_KEEP", false);
+}
+
 /// The workspace back (a prompt's CED finish: no 4K segment runs until the next prompt's first).
 pub fn k4Release(f: *Forward) !void {
-    const ws = &pf.state(f).k4ws;
+    const st = pf.state(f);
+    const ws = &st.k4ws;
     var b = ws.buf orelse return;
     try f.runner.stream.synchronize();
+    if (try wsKeepEnabled()) {
+        const hard = try wsFloorGiB();
+        const avail = graphs.memAvailableGiB();
+        if (st.agreement == null) st.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
+        const keep = try st.agreement.?.agree().all(st.agreement.?.agree().ctx, (avail orelse 0) >= hard + 1.0);
+        if (keep) {
+            ws.ready = false;
+            ws.kept = true;
+            return;
+        }
+    }
     const before = graphs.memAvailableGiB();
     if (ws.plan) |pl| for (pl.sizes.keys()) |k| {
         if (std.mem.indexOf(u8, k, K4.tag) != null) f.runner.forget(k);

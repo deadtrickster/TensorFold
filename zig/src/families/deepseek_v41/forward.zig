@@ -211,6 +211,8 @@ pub const Forward = struct {
     pub fn plan(f: *Forward, buckets: []const u32) !buffers.Plan {
         var p: buffers.Plan = .{ .a = f.arena.allocator() };
         for (buckets) |n| try p.add(try f.program(n));
+        if (f.stage_rank == null and !f.front_stage)
+            try @import("block_prefetch.zig").addShortTables(&p, f.arena.allocator(), f.cfg, f.widths, f.opts, try f.backbone(f.arena.allocator()));
         for (buckets) |n| f.planned_rows = @max(f.planned_rows, n);
         return p;
     }
@@ -374,8 +376,11 @@ pub const Forward = struct {
     /// Work enqueued from the device pick, on every rank, after the pick's copy back and before the host waits for it.
     pub const AfterPick = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, pick: PickDevice) anyerror!void };
 
+    /// Per-segment sampling parameters propagated symmetrically to both ranks on device-start hooks.
+    pub const SampleInfo = struct { seed: u64 = 0, temperature: f64 = 0.0, top_k: u32 = 0, top_p: f64 = 1.0, min_p: f64 = 0.0 };
+
     /// Work enqueued from sampled device choices (rows [row0, row0 + n) into `chosen` int64 [n]), every rank.
-    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void };
+    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64, s: ?SampleInfo) anyerror!void };
 
     pub fn pickDevice(f: *const Forward) ?PickDevice {
         return f.pick_last;

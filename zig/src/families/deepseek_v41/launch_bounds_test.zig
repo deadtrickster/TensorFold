@@ -89,3 +89,28 @@ test "DeepSeek bounds: L2 prefetch refuses excess threads before either driver l
     }
     try t.expectEqual(@as(usize, 4), Fake.calls);
 }
+
+test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3" {
+    const reg = contract.registry;
+    const a = t.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var checked: usize = 0;
+    for (reg.dsv41_1214) |r| {
+        const usage = reg.usageFor(r, .{ .major = 13, .minor = 3 });
+        try t.expectEqualDeep(reg.none, reg.usageFor(r, null));
+        for ([_]u32{ 0, 2, 4, 5 }) |minor| {
+            try t.expectEqualDeep(reg.none, reg.usageFor(r, .{ .major = 13, .minor = minor }));
+        }
+        for (contract.limits.sms, usage) |sm, u| {
+            if (sm.sm != 121) {
+                try t.expectEqual(@as(u32, 0), u.regs);
+                continue;
+            }
+            try t.expect(u.regs > 0 and u.bound > 0 and r.launch.threads > 0);
+            try t.expectEqual(@as(usize, 0), try contract.limits.cuda(r.launch, u, sm, &out, a));
+            checked += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 70), checked);
+}

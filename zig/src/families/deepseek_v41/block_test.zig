@@ -207,19 +207,31 @@ test "branch row threshold falls back to the main stream above its limit" {
     for (program) |call| try std.testing.expect(!call.side and !call.fork and !call.join);
 }
 
-/// Every `_plain` launch of a float projection (`<prefix>.plain`), by its weight's name.
+const plain_kernel = "tf_dsv41_plain_bf16.gemm";
+
+/// Every BF16 projection launch (`<prefix>.plain`), by its weight's name.
 fn plainLaunches(a: std.mem.Allocator, cs: []const calls.Call) !std.StringArrayHashMapUnmanaged(calls.Call) {
     var out: std.StringArrayHashMapUnmanaged(calls.Call) = .empty;
     for (cs) |call| {
-        if (!std.mem.eql(u8, call.name, "_plain")) continue;
-        const name = call.args[2].arg.t.role.weight;
+        if (!std.mem.eql(u8, call.name, plain_kernel)) continue;
+        try t.expect(!call.triton and !call.glue);
+        try t.expectEqual(@as(usize, 8), call.args.len);
+        const x = call.args[0].arg.t;
+        const w = call.args[1].arg.t;
+        const y = call.args[2].arg.t;
+        const name = w.role.weight;
         if (!std.mem.endsWith(u8, name, ".plain")) continue;
         try out.put(a, name, call);
-        // N is the row stride `_plain` stores with, and the grid's second dimension gives the outputs
-        try t.expectEqual(call.args[4].arg.t.stride[0], call.args[6].arg.i);
-        try t.expectEqual(@as(i64, 256), call.args[7].arg.i);
-        try t.expect(!call.args[8].arg.b and call.args[9].arg.b);
-        try t.expectEqual(call.args[4].arg.t.shape[1], call.grid[1]);
+        // GEMM takes X, W, Y, M, N, K, input row stride and output row stride.
+        try t.expect(x.dt == .bf16 and w.dt == .bf16 and y.dt == .bf16);
+        const m = call.args[3].arg.i;
+        const n = call.args[4].arg.i;
+        const k = call.args[5].arg.i;
+        try t.expectEqualSlices(i64, &.{ m, k }, x.shape);
+        try t.expectEqualSlices(i64, &.{ n, k }, w.shape);
+        try t.expectEqualSlices(i64, &.{ m, n }, y.shape);
+        try t.expectEqual(x.stride[0], call.args[6].arg.i);
+        try t.expectEqual(y.stride[0], call.args[7].arg.i);
     }
     return out;
 }
@@ -245,7 +257,7 @@ fn expectNoExl3(arg: calls.Arg) anyerror!void {
             try t.expect(std.mem.endsWith(u8, name, ".plain"));
 }
 
-test "a float projection runs on `_plain` into its own columns, in a decode window and in a prompt segment" {
+test "a float projection runs on the BF16 GEMM into its own columns, in a decode window and in a prompt segment" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -254,15 +266,17 @@ test "a float projection runs on `_plain` into its own columns, in a decode wind
     const hd: i64 = c.head_dim;
     // layer 2 is a ratio-2 KV and index source, so its block holds all five projections names.plainOf covers
     for (@import("float_linear.zig").projections) |proj| try w.dense.put(a, try std.fmt.allocPrint(a, "L2.attn.{s}", .{proj}), 0);
-    const window_calls = try block.emit(a, &c, &w, .{}, &.{2}, 8, 0, false);
+    // Exercise the indexer projection even in this eight-row fixture (0050 skips it by default).
+    const opts = block.Options{ .short_idx_skip = false };
+    const window_calls = try block.emit(a, &c, &w, opts, &.{2}, 8, 0, false);
     const window = try plainLaunches(a, window_calls);
     try t.expectEqual(@as(usize, 5), window.count());
     const gate = window.get("L2.attn.comp_wgate.plain").?;
     // the compressor's two projections share one row: the gate's half starts at its own column, with the row's stride
-    try t.expectEqual(2 * hd, gate.args[6].arg.i);
-    try t.expectEqual(2 * hd, gate.args[4].arg.t.offset);
-    try t.expectEqual(hd, gate.grid[1]);
-    try t.expectEqual(@as(i64, 0), window.get("L2.attn.comp_wkv.plain").?.args[4].arg.t.offset);
+    try t.expectEqual(2 * hd, gate.args[7].arg.i);
+    try t.expectEqual(2 * hd, gate.args[2].arg.t.offset);
+    try t.expectEqual(hd, gate.args[4].arg.i);
+    try t.expectEqual(@as(i64, 0), window.get("L2.attn.comp_wkv.plain").?.args[2].arg.t.offset);
     try t.expectEqual(@as(i64, c.hidden), window.get("L2.attn.wq_a.plain").?.args[5].arg.i);
     try w.gm.put(a, 2, .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
     const segment_calls = try @import("block_prefill.zig").emitPrefill(a, &c, &w, .{}, &.{2}, 64, 0, false);
@@ -271,11 +285,11 @@ test "a float projection runs on `_plain` into its own columns, in a decode wind
         try t.expect(segment.get(name) != null);
     for ([_][]const calls.Call{ window_calls, segment_calls }) |program| for (program) |call| for (call.args) |named| try expectNoExl3(named.arg);
     // the widths the fixture holds: every projection keeps its EXL3 group and no float launch is emitted
-    const kept = try plainLaunches(a, try block.emit(a, &c, &try widths(a), .{}, &.{2}, 8, 0, false));
+    const kept = try plainLaunches(a, try block.emit(a, &c, &try widths(a), opts, &.{2}, 8, 0, false));
     try t.expectEqual(@as(usize, 0), kept.count());
 }
 
-test "a float projection's L2 prefetch source is its fp32 matrix whole, never its EXL3 parts" {
+test "a float projection's L2 prefetch source is its BF16 matrix whole, never its EXL3 parts" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -286,10 +300,10 @@ test "a float projection's L2 prefetch source is its fp32 matrix whole, never it
     const srcs = try e.l2pfSources(2, .x);
     // the x and q groups' float members; ix_wk has no prefetch site
     const want = [_]struct { []const u8, u64 }{
-        .{ "L2.attn.wq_a", @as(u64, 4) * c.hidden * c.q_lora },
-        .{ "L2.attn.comp_wkv", @as(u64, 4) * c.hidden * c.head_dim },
-        .{ "L2.attn.comp_wgate", @as(u64, 4) * c.hidden * c.head_dim },
-        .{ "L2.attn.ix_wq_b", @as(u64, 4) * c.q_lora * c.index_heads * c.index_dim },
+        .{ "L2.attn.wq_a", @as(u64, 2) * c.hidden * c.q_lora },
+        .{ "L2.attn.comp_wkv", @as(u64, 2) * c.hidden * c.head_dim },
+        .{ "L2.attn.comp_wgate", @as(u64, 2) * c.hidden * c.head_dim },
+        .{ "L2.attn.ix_wq_b", @as(u64, 2) * c.q_lora * c.index_heads * c.index_dim },
     };
     for (want) |x| {
         var found = false;
@@ -312,15 +326,50 @@ test "with `r1` a float ix_wq_b reads the q rows its own `_rms` launch normed" {
     // RMS_FOLD hands the indexer unnormed rows, and no rot_in is in a float projection's path to norm them
     var normed: ?[]const u8 = null;
     var plain_x: ?[]const u8 = null;
-    for (try block.emit(a, &c, &w, .{ .r1 = true }, &.{2}, 8, 0, false)) |call| {
+    for (try block.emit(a, &c, &w, .{ .r1 = true, .short_idx_skip = false }, &.{2}, 8, 0, false)) |call| {
         if (std.mem.eql(u8, call.name, "_rms") and std.mem.eql(u8, call.args[2].arg.t.role.weight, "L2.attn.q_norm")) {
             try t.expectEqualStrings("L.qa", call.args[0].arg.t.role.buf);
             normed = call.args[3].arg.t.role.buf;
         }
-        if (std.mem.eql(u8, call.name, "_plain") and std.mem.eql(u8, call.args[2].arg.t.role.weight, "L2.attn.ix_wq_b.plain")) {
+        if (std.mem.eql(u8, call.name, plain_kernel) and std.mem.eql(u8, call.args[1].arg.t.role.weight, "L2.attn.ix_wq_b.plain")) {
             try t.expect(normed != null);
             plain_x = call.args[0].arg.t.role.buf;
         }
     }
     try t.expectEqualStrings(normed orelse return error.TestUnexpectedResult, plain_x orelse return error.TestUnexpectedResult);
+}
+
+test "l2pf_skip_ix (0112): short-context decode prefetchXDecode omits ix_wq_b and binds s.L<i>.pf.x.noix" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w = try widths(a);
+    const c: Config = .{};
+    var e: block.Emitter = .{ .a = a, .cfg = &c, .w = &w, .o = .{ .short_idx_skip = true }, .n = 1, .start = 0 };
+    const noix = try e.l2pfSourcesNoIx(2);
+    var saw_wqb = false;
+    for (noix) |s| {
+        try t.expect(std.mem.indexOf(u8, s.name, "ix_wq_b") == null);
+        if (std.mem.indexOf(u8, s.name, "wq_b") != null) saw_wqb = true;
+    }
+    try t.expect(saw_wqb);
+    // At short context (start=0, n=1), decode layer 1's prefetchXDecode targets s.L2.pf.x.noix; at long context (start=2000), s.L2.pf.x.
+    var saw_short = false;
+    for (try block.emit(a, &c, &w, .{ .short_idx_skip = true }, &.{ 1, 2 }, 1, 0, false)) |call| {
+        if (std.mem.eql(u8, call.name, "tf_dsv41_l2pace_v1.paced")) {
+            const role = call.args[0].arg.opaque_table.role.buf;
+            if (std.mem.eql(u8, role, "s.L2.pf.x.noix")) saw_short = true;
+            try t.expect(!std.mem.eql(u8, role, "s.L2.pf.x"));
+        }
+    }
+    try t.expect(saw_short);
+    var saw_long = false;
+    for (try block.emit(a, &c, &w, .{ .short_idx_skip = true }, &.{ 1, 2 }, 1, 2000, false)) |call| {
+        if (std.mem.eql(u8, call.name, "tf_dsv41_l2pace_v1.paced")) {
+            const role = call.args[0].arg.opaque_table.role.buf;
+            if (std.mem.eql(u8, role, "s.L2.pf.x")) saw_long = true;
+            try t.expect(!std.mem.eql(u8, role, "s.L2.pf.x.noix"));
+        }
+    }
+    try t.expect(saw_long);
 }

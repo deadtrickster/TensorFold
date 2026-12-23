@@ -4,6 +4,7 @@ const std = @import("std");
 const exl3 = @import("cuda").qlinear.block.experts;
 const dense = @import("cuda").qlinear.block.dense;
 const replay = @import("kernels_replay.zig");
+const ops = @import("kernels_ops.zig");
 
 const Call = replay.Call;
 const Arg = replay.Arg;
@@ -23,13 +24,14 @@ pub fn linearExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []co
         try o.rotIn(x.ptr, try ioType(x.dtype), try c.ptr(1), try c.ptr(2), try dim(x, 0), try dim(x, 1));
         return true;
     }
-    if (is(func, "linear") or is(func, "linear_skip")) {
+    if (is(func, "linear") or is(func, "linear_skip") or is(func, "linear_kit")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "stride_k", "stride_nb", "svh", "bias", "y", "Z", "counters", "K2", "cb", "SK", "WK", "skip" } };
         if (try c.int(10) != 2) return false; // mul1 only is built (every DeepSeek-V4.1 matrix)
         const xh = try c.tensor(0);
         const y = try c.tensor(6);
         const skip: u64 = if (is(func, "linear_skip")) try c.ptrOrNull(13) else 0;
-        try o.linear(xh.ptr, try c.ptr(1), try c.int(2), try c.int(3), try c.ptr(4), try c.ptrOrNull(5), y.ptr, try ioType(y.dtype), try c.ptrOrNull(7), try c.ptr(8), try dim(xh, 0), try dim(xh, 1), try dim(y, 1), try c.u(9), try c.usz(11), try c.usz(12), skip);
+        const y_dt: dense.DType = if (is(func, "linear_kit")) .f32_kit else try ioType(y.dtype);
+        try o.linear(xh.ptr, try c.ptr(1), try c.int(2), try c.int(3), try c.ptr(4), try c.ptrOrNull(5), y.ptr, y_dt, try c.ptrOrNull(7), try c.ptr(8), try dim(xh, 0), try dim(xh, 1), try dim(y, 1), try c.u(9), try c.usz(11), try c.usz(12), skip);
         return true;
     }
     if (is(func, "unpack")) {
@@ -81,11 +83,15 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
         return true;
     }
     if (is(func, "linear")) {
-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "svh", "ys", "Z", "counters", "meta", "programs", "K2", "WK", "minb", "pdl" } };
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "svh", "ys", "Z", "counters", "meta", "programs", "K2", "WK", "minb", "pdl", "rot_suh" } };
         const T = try c.list(1);
         const svh = try c.list(2);
         const ys = try c.list(3);
         const meta = try c.list(6);
+        const rot_suh_opt: []const Arg = if (try c.opt(12)) |v| switch (v) {
+            .list => |l| l,
+            else => return error.WrongArgument,
+        } else &.{};
         const n = T.len;
         if (n < 1 or n > dense.max_seg or svh.len != n or ys.len != n or meta.len != 11 * n) return error.WrongArgument;
         const xh = try c.ptr(0);
@@ -105,6 +111,11 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
             };
             if (T[i] != .tensor or svh[i] != .tensor or ys[i] != .tensor) return error.WrongArgument;
             const y = ys[i].tensor;
+            const rs_ptr: u64 = if (i < rot_suh_opt.len) switch (rot_suh_opt[i]) {
+                .tensor => |rt| if (numel(rt) != 0) rt.ptr + @as(u64, @intCast(m[9])) * 2 else 0,
+                .none => 0,
+                else => return error.WrongArgument,
+            } else 0;
             tab.s[i] = .{
                 .xh = xh + 2 * @as(u64, @intCast(m[6])),
                 .T = T[i].tensor.ptr,
@@ -120,6 +131,7 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
                 .wk = @intCast(m[3]),
                 .p0 = @intCast(m[10]),
                 .ld = @intCast(y.stride[0]),
+                .rot_suh = rs_ptr,
             };
         }
         const programs = try c.usz(7);
@@ -219,7 +231,12 @@ pub fn expertsExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
     }
     if (is(func, "combine_add")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "y", "wts", "sy", "out", "rows", "D", "slots" } };
-        try o.combineAdd(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
+        const y_t = try c.tensor(0);
+        if (y_t.dtype == .bf16) {
+            try o.gmCombineAddBf16(y_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
+            return true;
+        }
+        try o.combineAdd(y_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
         return true;
     }
     if (is(func, "down_combine")) {
@@ -292,8 +309,28 @@ pub fn x3ldEpiExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
     return false;
 }
 
+var gm_v3_cached: ?bool = null;
+
+fn gmV3Enabled() bool {
+    if (gm_v3_cached) |v| return v;
+    const v = exl3.gmV3() catch false;
+    gm_v3_cached = v;
+    if (v) std.log.scoped(.dsv41).info("x3gm v3: enabled (TF_DSV41_GM_V3=1, gu={d}/{d}, dn={d})", .{ exl3.v3_default.gu[0], exl3.v3_default.gu[1], exl3.v3_default.dn });
+    return v;
+}
+
+/// Shared eligibility predicate for paired rot -> gateup2 FP8 in-place activation packing.
+pub fn pfMoeFp8RotEligible(pairs: usize, K: usize) bool {
+    return pairs >= 64 and K >= 512 and K <= 16384 and (K & 127) == 0;
+}
+
+/// Byte offset of per-row FP32 scales packed into the upper half of the FP16 xg/xu buffer.
+pub fn pfMoeFp8ScaleOff(pairs: usize, K: usize) usize {
+    return (pairs * K + 255) & ~@as(usize, 255);
+}
+
 // tf_dsv41_x3gm_v1 (x3gm.cpp)
-pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
+pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
     if (is(func, "gateup")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg", "xu", "tg", "tu", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "k2", "shx", "cfg", "use_ticket", "limit", "tables" } };
         try o.gmGateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.usz(14), try c.usz(15), try c.u(16), try c.boolean(17, false), try c.usz(18), try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
@@ -306,18 +343,73 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
     }
     if (is(func, "gateup2")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg", "xu", "tg", "tu", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "shx", "cfg", "use_ticket", "limit", "tables" } };
-        try o.gm2Gateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), try c.usz(15), try c.usz(16), try c.boolean(17, false), try c.usz(18), try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+        const shx = try c.boolean(17, false);
+        const cfg = try c.usz(18);
+        const K = try c.usz(15);
+        const N = try c.usz(16);
+        const xg_t = try c.tensor(0);
+        const P = try dim(xg_t, 0);
+        if (o.f.gm_fp8 != null and pfMoeFp8RotEligible(P, K) and (N & 127) == 0) {
+            const sc_off = pfMoeFp8ScaleOff(P, K);
+            const xg_ptr = xg_t.ptr;
+            const xu_ptr = try c.ptr(1);
+            try o.gmFp8Gateup(xg_ptr, xg_ptr + sc_off, xu_ptr, xu_ptr + sc_off, try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, shx, cfg == exl3.gu2_cfg and !shx, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+            return true;
+        }
+        if (gmV3Enabled() and cfg != exl3.gu2_cfg) {
+            const v = exl3.v3_default.gu[if (shx) 0 else 1];
+            try o.gm3Gateup(v, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, shx, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+        } else {
+            try o.gm2Gateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, shx, cfg, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+        }
         return true;
     }
     if (is(func, "down2")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xd", "td", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_d", "y", "K", "N", "cfg", "use_ticket", "tables" } };
-        try o.gm2Down(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.usz(11), try c.usz(12), try c.usz(13), try c.boolean(14, true), try c.boolean(15, false));
+        const K = try c.usz(11);
+        const N = try c.usz(12);
+        const xd_t = try c.tensor(0);
+        const y_t = try c.tensor(10);
+        const P = try dim(xd_t, 0);
+        if (o.f.gm_fp8 != null and P >= 64 and (K & 63) == 0 and (N & 127) == 0) {
+            if (scratch) |sc| {
+                const xd8_bytes = (P * K + 255) & ~@as(usize, 255);
+                const sxd_bytes = P * @sizeOf(f32);
+                const lease = try sc.acquire(o.s, xd8_bytes + sxd_bytes);
+                defer lease.release();
+                const xd8_ptr = lease.ptr;
+                const sxd_ptr = lease.ptr + xd8_bytes;
+                try o.gmQuantE4m3(xd_t.ptr, xd8_ptr, sxd_ptr, P, K);
+                if (y_t.dtype == .bf16) {
+                    try o.gmFp8DownBf16(xd8_ptr, sxd_ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), y_t.ptr, K, N, try c.boolean(14, true), try c.boolean(15, false));
+                } else {
+                    try o.gmFp8Down(xd8_ptr, sxd_ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), y_t.ptr, K, N, try c.boolean(14, true), try c.boolean(15, false));
+                }
+                return true;
+            }
+        }
+        if (y_t.dtype == .bf16) return error.WrongArgument;
+        if (gmV3Enabled()) {
+            try o.gm3Down(exl3.v3_default.dn, xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, try c.boolean(14, true), try c.boolean(15, false));
+        } else {
+            try o.gm2Down(xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, try c.usz(13), try c.boolean(14, true), try c.boolean(15, false));
+        }
         return true;
     }
     if (is(func, "rot")) {
         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "x_stride", "pick", "suh0", "suh1", "out0", "out1", "K", "slots", "pairs", "mats" } };
         const x = try c.tensor(0);
-        try o.gmRot(try input(x.dtype), x.ptr, try c.usz(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.usz(7), try c.usz(8), try c.usz(9), try c.usz(10));
+        const K = try c.usz(7);
+        const pairs = try c.usz(9);
+        const mats = try c.usz(10);
+        if (o.f.gm_fp8 != null and pfMoeFp8RotEligible(pairs, K)) {
+            const sc_off = pfMoeFp8ScaleOff(pairs, K);
+            const out0 = try c.ptr(5);
+            const out1 = try c.ptr(6);
+            try o.gmRotFp8(try input(x.dtype), x.ptr, try c.usz(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), out0, out0 + sc_off, out1, out1 + sc_off, K, try c.usz(8), pairs, mats);
+            return true;
+        }
+        try o.gmRot(try input(x.dtype), x.ptr, try c.usz(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), K, try c.usz(8), pairs, mats);
         return true;
     }
     if (is(func, "dequant")) {
@@ -327,4 +419,19 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
         return true;
     }
     return false;
+}
+
+test "pfMoeFp8RotEligible and in-place scale packing stay within FP16 buffer" {
+    try std.testing.expect(pfMoeFp8RotEligible(32768, 5120));
+    try std.testing.expect(pfMoeFp8RotEligible(64, 5120));
+    try std.testing.expect(!pfMoeFp8RotEligible(63, 5120));
+    try std.testing.expect(!pfMoeFp8RotEligible(1024, 256));
+    try std.testing.expect(!pfMoeFp8RotEligible(1024, 5120 + 64));
+    for ([_]usize{ 64, 127, 1024, 32768 }) |pairs| {
+        const K: usize = 5120;
+        const off = pfMoeFp8ScaleOff(pairs, K);
+        try std.testing.expectEqual(@as(usize, 0), off & 255);
+        try std.testing.expect(off >= pairs * K);
+        try std.testing.expect(off + pairs * @sizeOf(f32) <= pairs * K * 2);
+    }
 }

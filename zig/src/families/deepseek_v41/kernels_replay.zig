@@ -194,17 +194,33 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
     if (is(ext, "tf_dsv41_dense3_v1")) return segExt(k.linears(s), func, args, kwargs, true);
     if (is(ext, "tensorfold_exl3_experts_v1")) return expertsExt(k.experts(s), func, args, kwargs);
     if (is(ext, "tf_dsv41_x3ld_v1") or is(ext, "tf_dsv41_x3pf_v1")) return groupedExt(k.experts(s), ext, func, args, kwargs);
-    if (is(ext, "tf_dsv41_x3gm_v1")) return x3gmExt(k.experts(s), func, args, kwargs);
+    if (is(ext, "tf_dsv41_x3gm_v1")) return x3gmExt(k.experts(s), k.pfd_fp8_scratch, func, args, kwargs);
     if (is(ext, "tf_dsv41_x3ld_epi_v1")) return x3ldEpiExt(k.experts(s), func, args, kwargs);
     if (is(ext, "tf_dsv41_attn_cuda_v1")) return attnExt(k.others(s), func, args, kwargs);
     if (is(ext, "tf_dsv41_topk_b_v1") and is(func, "topk")) return topkCall(k.others(s), args, kwargs, true);
     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "run")) return mhcRun(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "coef")) return mhcCoef(k.others(s), args, kwargs);
+    if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "proj_coef")) return mhcProjCoef(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "run")) return mhcPfRun(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route")) return route(k.others(s), args, kwargs);
-    if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), func, args, kwargs);
+    if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), k.linears(s), func, args, kwargs);
     if (is(ext, "tf_dsv41_l2pace_v1") and is(func, "paced")) return paced(k.others(s), args, kwargs);
     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "segments")) return segments(k.others(s), args, kwargs);
+    if (is(ext, "tf_dsv41_glue_v1") and is(func, "engram_fuse_dec")) return engramFuseDec(k.others(s), args, kwargs);
+    if (is(ext, "tf_dsv41_plain_bf16") and (is(func, "gemm") or is(func, "gemm_f32") or is(func, "engram_fp8"))) {
+        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "w", "out", "m", "n", "k", "x_rs", "y_rs" } };
+        if (is(func, "engram_fp8")) {
+            try k.others(s).engramFp8Gemm(k.plain_blas, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.usz(3), try c.usz(4), try c.usz(5), try c.usz(6), try c.usz(7));
+            return true;
+        }
+        const pb = k.plain_blas orelse return error.Unsupported;
+        if (is(func, "gemm_f32")) {
+            try pb.runF32(s, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.usz(3), try c.usz(4), try c.usz(5), try c.usz(6), try c.usz(7));
+        } else {
+            try pb.run(s, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.usz(3), try c.usz(4), try c.usz(5), try c.usz(6), try c.usz(7));
+        }
+        return true;
+    }
     return false; // engram_gate.gate_copy reads host-mapped words a capture cannot relocate: not replayed
 }
 
@@ -218,11 +234,13 @@ const attnExt = replay_ops.attnExt;
 const topkCall = replay_ops.topkCall;
 const mhcRun = replay_ops.mhcRun;
 const mhcCoef = replay_ops.mhcCoef;
+const mhcProjCoef = replay_ops.mhcProjCoef;
 const mhcPfRun = replay_ops.mhcPfRun;
 const route = replay_ops.route;
 const pfdenseExt = replay_ops.pfdenseExt;
 const paced = replay_ops.paced;
 const segments = replay_ops.segments;
+const engramFuseDec = replay_ops.engramFuseDec;
 
 test "arguments by position and keyword" {
     const shape = [_]i64{ 2, 3 };

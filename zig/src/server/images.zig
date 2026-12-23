@@ -12,9 +12,10 @@ const image_pieces = @import("image_pieces.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 
-/// images.py's limits: an image's and a request's encoded bytes, and the visual tokens of a low-detail image.
-pub const max_image_bytes = 10 << 20;
-pub const max_request_bytes = 20 << 20;
+/// Chat limits: an image's and a request's encoded bytes, and the visual tokens of a low-detail image.
+pub const max_image_bytes = 32 << 20;
+pub const max_request_bytes = 128 << 20;
+pub const request_bytes_error = std.fmt.comptimePrint("the request's images exceed {d} MB encoded", .{max_request_bytes >> 20});
 const low_detail_tokens = 256;
 
 /// A request's encoded image bytes: each image's and all of them together; the defaults are chat's.
@@ -88,9 +89,9 @@ pub const Fetch = struct {
 pub fn sourceBytes(cx: *Cx, fetch: ?Fetch, url: []const u8, limits: ByteLimits, used: usize, deadline: std.Io.Timestamp) errors.Refused![]const u8 {
     const limit = @min(limits.each, limits.total - used);
     if (std.ascii.startsWithIgnoreCase(url, "data:")) {
-        if (limits.isChat()) { // images.py's words: the image's own cap, then the request's 20 MB
+        if (limits.isChat()) { // check the per-image cap first, then the total
             const bytes = try dataBytes(cx, url);
-            if (bytes.len > limit) return cx.refuse("the request's images exceed 20 MB encoded");
+            if (bytes.len > limit) return cx.refuse(request_bytes_error);
             return bytes;
         }
         return dataBytesOf(cx, url, limit, "image") catch |e| {
@@ -174,8 +175,10 @@ pub fn sniff(bytes: []const u8) Format {
     return .other;
 }
 
-/// Map an image preprocessor failure into a HTTP 400/500 refusal for 0-based image `i`.
+/// Map an image preprocessor failure to an HTTP refusal for 0-based image `i`.
 pub fn refusalFor(cx: *Cx, explain: ?*const fn (anyerror) ?[]const u8, i: usize, each: usize, err: anyerror) errors.Refused {
+    if (err == error.VisionConnect or err == error.VisionIo or err == error.VisionProtocol)
+        return cx.wait("vision_unavailable", "image {d}: vision encoder sidecar unavailable ({s})", .{ i + 1, @errorName(err) });
     if (explain) |words| if (words(err)) |w| return cx.refuse(try std.fmt.allocPrint(cx.a, "image {d}: {s}", .{ i + 1, w }));
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -254,7 +257,7 @@ pub fn expandWith(vision: ?api.Vision, fetch: ?Fetch, text: model_text.Text, cx:
         if (@import("resource_limits").enabled()) {
             if (@import("ocr/size.zig").of(bytes)) |wh| {
                 const pixels = @as(u64, wh[0]) * wh[1];
-                if (pixels > (32 << 20) - pixels_total) return cx.refuse("the request's images exceed 32 MiPixels decoded");
+                if (pixels > (320 << 20) - pixels_total) return cx.refuse("the request's images exceed 320 MiPixels decoded");
                 pixels_total += pixels;
             }
         }
@@ -361,9 +364,10 @@ test "data URLs decode; remote URLs are refused" {
         try std.testing.expectError(error.Refused, sourceBytes(&cx, null, u, .{}, 0, never));
         try std.testing.expectEqualStrings("images require data URLs or public HTTPS URLs", cx.message);
     }
-    // chat's limits keep images.py's words: 3 bytes past the 2 left of the request's 20 MB
+    // A three-byte part fits the last three bytes, but not the last two.
+    try std.testing.expectEqualStrings("abc", try sourceBytes(&cx, null, "data:,abc", .{}, max_request_bytes - 3, never));
     try std.testing.expectError(error.Refused, sourceBytes(&cx, null, "data:,abc", .{}, max_request_bytes - 2, never));
-    try std.testing.expectEqualStrings("the request's images exceed 20 MB encoded", cx.message);
+    try std.testing.expectEqualStrings("the request's images exceed 128 MB encoded", cx.message);
     // a route with its own limits is told which limit it crossed
     try std.testing.expectError(error.Refused, sourceBytes(&cx, null, "data:,abc", .{ .each = 2, .total = 32 << 20 }, 0, never));
     try std.testing.expectEqualStrings("image is empty or exceeds the encoded byte limit of 2 bytes", cx.message);
@@ -463,6 +467,50 @@ fn libraryWords(err: anyerror) ?[]const u8 {
     return if (err == error.NoJpegLibrary) "JPEG images need the decoder library" else null;
 }
 
+test "a missed vision probe does not reject images, but an unavailable encoder returns 503" {
+    const Probe = struct {
+        fn down() bool {
+            return false;
+        }
+
+        fn unavailable(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u32) anyerror!api.PreparedImage {
+            return error.VisionConnect;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    var dummy: u8 = 0;
+    var v: api.Vision = .{ .ctx = &dummy, .prepare = fakePrepare, .sidecar_ready = Probe.down, .image_token = 9, .image_tokens = 64, .max_images = 4 };
+    const text = (try json.parseText(cx.a,
+        \\[{"role":"user","content":"hi"}]
+    )).ok;
+    try std.testing.expect((try expand(v, null, MarkText.text(), &cx, text, &.{1}, 0)) == null);
+    const image = (try json.parseText(cx.a,
+        \\[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,%FF%D8%FFab"}},{"type":"image_url","image_url":{"url":"data:,%FF%D8%FFcd"}}]}]
+    )).ok;
+    const expanded = (try expand(v, null, MarkText.text(), &cx, image, &.{ 9, 9 }, 0)).?;
+    try std.testing.expectEqual(@as(usize, 2), expanded.images.len);
+
+    v.prepare = Probe.unavailable;
+    try std.testing.expectError(error.Refused, expand(v, null, MarkText.text(), &cx, image, &.{ 9, 9 }, 0));
+    try std.testing.expectEqual(@as(u16, 503), cx.status());
+    try std.testing.expectEqualStrings("vision_unavailable", cx.code.?);
+}
+
+test "a sidecar transport failure is retryable, a rejected image is still a client error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    for ([_]anyerror{ error.VisionConnect, error.VisionIo, error.VisionProtocol }) |err| {
+        try std.testing.expect(refusalFor(&cx, null, 0, 1024, err) == error.Refused);
+        try std.testing.expectEqual(@as(u16, 503), cx.status());
+    }
+    cx = .{ .a = arena.allocator() };
+    try std.testing.expect(refusalFor(&cx, null, 0, 1024, error.VisionFailed) == error.Refused);
+    try std.testing.expectEqual(@as(u16, 400), cx.status());
+}
+
 test "a prepare error the engine words is refused in the engine's words, others in the server's" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -514,7 +562,7 @@ test "--vision-urls: an https part's bytes come from the fetch, within what the 
     const x = (try expand(v, fetch, MarkText.text(), &cx, msgs, &[_]u32{ 1, 9, 9, 2 }, 0)).?;
     try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 9, 9, 2 }, x.ids); // 2 tokens, then the fetched image's 3
     try std.testing.expectEqual(@as(u32, 3), x.images[1].at);
-    try std.testing.expectEqual(@as(usize, max_image_bytes), Pages.limits[0]); // 5 bytes used of 20 MB: 10 MB left
+    try std.testing.expectEqual(@as(usize, max_image_bytes), Pages.limits[0]); // the per-image limit still binds
     // the fetch's refusal is the request's; without the fetch the URL is refused by the flag's name
     const missing = switch (try json.parseText(a, "[{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"https://e.com/gone.png\"}}]}]")) {
         .ok => |m| m,

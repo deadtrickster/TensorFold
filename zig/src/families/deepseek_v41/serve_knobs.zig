@@ -100,6 +100,11 @@ pub fn indexBound(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
 }
 
+/// TF_DSV41_SHORT_IDX_SKIP (1 by default): skip decode indexer scoring/top-k when end <= ratio * index_topk.
+pub fn shortIdxSkip(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_SHORT_IDX_SKIP", get("TF_DSV41_SHORT_IDX_SKIP"), true);
+}
+
 /// TF_DSV41_PREFETCH_AHEAD (0 by default): the next prompt segment's Engram reads before this one runs.
 pub fn prefetchAhead(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_PREFETCH_AHEAD", get("TF_DSV41_PREFETCH_AHEAD"), false);
@@ -123,6 +128,16 @@ pub fn routerGroupRot(get: Get) !bool {
 /// TF_DSV41_X3LD_EPI (unset / 0 off, 1 on, else refused): the decode MoE's expert epilogues in x3ld's tail.
 pub fn x3ldEpi(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_X3LD_EPI", get("TF_DSV41_X3LD_EPI"), false);
+}
+
+/// TF_DSV41_CUDA_FUSE_DEC (0 off, unset / 1 on): native sm_121 CUDA Engram _fuse_dec epilogue.
+pub fn cudaFuseDec(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_CUDA_FUSE_DEC", get("TF_DSV41_CUDA_FUSE_DEC"), true);
+}
+
+/// TF_DSV41_ENGRAM_WKV_FP8 (unset / 0 off, 1 on): opt-in FP8 E4M3 quantization of engram.wkv on upload.
+pub fn engramWkvFp8(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_ENGRAM_WKV_FP8", get("TF_DSV41_ENGRAM_WKV_FP8"), false);
 }
 
 /// The decode R1 set (ATTN_SPLIT=4 and seven switches at 1), or TF_DSV41_R1 (wins): R1 runs whole or not at all.

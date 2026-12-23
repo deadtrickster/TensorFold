@@ -493,6 +493,7 @@ pub const repetition_sampling = @import("repetition_sampling_records.zig");
 pub const landed_cuda = joins.landed_cuda;
 pub const all_cuda = joins.all_cuda;
 pub const dsv41_pending = joins.dsv41_pending;
+pub const dsv41_1214 = @import("dsv41_1214_records.zig").records;
 pub const sensenova_mhc = @import("sensenova_mhc_records.zig");
 test {
     _ = sensenova_mhc;

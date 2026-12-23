@@ -92,6 +92,7 @@ pub const v3_variants = gmk.v3_variants;
 pub const gm3Symbol = gmk.gm3Symbol;
 pub const v3Of = gmk.v3Of;
 pub const gmV3 = gmk.gmV3;
+pub const gmFp8 = gmk.gmFp8;
 pub const v3_default = gmk.v3_default;
 pub const gmTuned2 = gmk.gmTuned2;
 pub const gm2WidthsOk = gmk.gm2WidthsOk;
@@ -111,6 +112,8 @@ pub const gmDnSymbol = gmk.gmDnSymbol;
 pub const gmDequantSymbol = gmk.gmDequantSymbol;
 pub const GmArgs = gmk.GmArgs;
 pub const gmCheck = gmk.gmCheck;
+pub const gmFp8Shape = gmk.gmFp8Shape;
+pub const GmFp8 = gmk.GmFp8;
 
 /// TF_DSV41_PF_TBO_GM_SMS (under TF_DSV41_PF_TBO): the SMs x3gm's persistent grid covers at most; 0: every SM
 pub var gm_sms_cap: usize = 0;
@@ -150,6 +153,7 @@ pub const Functions = struct {
     gm2_gu2: Gm,
     gm3: [v3_variants.len]Gm,
     epi: [3][epi_pds.len][ranges.len]cuda.Function, // [EpiKind][pd - 1][range]
+    gm_fp8: ?GmFp8 = null,
 
     pub fn resolveBase(experts: cuda.Module) !Functions {
         var f: Functions = undefined;
@@ -165,6 +169,7 @@ pub const Functions = struct {
         f.combine = try experts.function(up_sym.combine);
         f.combine_add = try experts.function(up_sym.combine_add);
         f.down_combine = .{ try experts.function(up_sym.down_combine_f32), try experts.function(up_sym.down_combine_bf16) };
+        f.gm_fp8 = null;
         return f;
     }
 
@@ -197,7 +202,12 @@ pub const Functions = struct {
         inline for (v3_variants, 0..) |v, i| f.gm3[i] = try gmResolve(x3gm3, gm3Symbol(v), gm2Shape(v.mats, v.xm, v.t), optin);
         f.gm_plan = try x3gm_plan.function("_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_");
         f.gm_rot = .{ .{ try x3gm.function(gm_sym.rot_bf16_1), try x3gm.function(gm_sym.rot_bf16_2) }, .{ try x3gm.function(gm_sym.rot_f16_1), try x3gm.function(gm_sym.rot_f16_2) } };
+        f.gm_fp8 = null;
         return f;
+    }
+
+    pub fn resolveFp8(f: *Functions, m: cuda.Module, optin: u32) !void {
+        f.gm_fp8 = try GmFp8.resolve(m, optin);
     }
 };
 
@@ -213,6 +223,10 @@ pub fn fitShared(f: cuda.Function, name: []const u8, bytes: u32, optin: u32) !bo
 }
 
 /// x3gm.cu launch<>'s first call: the shared memory attribute, then the CTAs an SM it allows (0: does not fit).
+pub fn gmResolvePub(m: cuda.Module, name: [:0]const u8, shape: GmShape, optin: u32) !Gm {
+    return gmResolve(m, name, shape, optin);
+}
+
 fn gmResolve(m: cuda.Module, name: [:0]const u8, shape: GmShape, optin: u32) !Gm {
     const f = try m.function(name);
     const ok = try fitShared(f, name, shape.smem, optin);
@@ -344,7 +358,11 @@ pub const Ops = struct {
         var a: cuda.Args = .{};
         g.add(&a);
         a.add(epi);
-        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.nexp, g.N / 128, g.mats * g.SK * mt }, 128, 0, false, &a);
+        const grid: [3]usize = if (kind == .gu)
+            .{ g.N / 128, g.mats * g.SK * mt, g.nexp }
+        else
+            .{ g.nexp, g.mats * g.SK * mt, g.N / 128 };
+        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, grid, 128, 0, false, &a);
     }
 
     /// x3pf (expert_prefill.grouped): the same Z, MTL member tiles a program.
@@ -384,7 +402,7 @@ pub const Ops = struct {
         a.add(int(x_stride));
         for ([_]u64{ pick, suh0, suh1, out0, out1 }) |v| a.add(v);
         for ([_]usize{ K, slots, E }) |v| a.add(int(v));
-        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, K / 128, 2 }, 32, 0, false, &a);
+        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, (K / 128 + 3) / 4, 1 }, 128, 0, false, &a);
     }
 
     /// Independent grouping/rotation CTAs share a launch, with no inter-CTA handoff. Invalid picks leave Xh untouched.
@@ -395,7 +413,7 @@ pub const Ops = struct {
         a.add(int(x_stride));
         for ([_]u64{ pick, suh0, suh1, out0, out1, uids, ucount, members }) |v| a.add(v);
         for ([_]usize{ rows, K, slots, E, maxm }) |v| a.add(int(v));
-        const tiles = rows * slots * (K / 128) * 2;
+        const tiles = rows * slots * (K / 128);
         try go(o.f.group_rot, o.s, .{ 1 + (tiles + 31) / 32, 1, 1 }, 1024, 0, false, &a);
     }
 
@@ -463,6 +481,12 @@ pub const Ops = struct {
     pub const gm3Down = gmk.gm3Down;
     pub const gmPlan = gmk.gmPlan;
     pub const gmDequant = gmk.gmDequant;
+    pub const gmRotFp8 = gmk.gmRotFp8;
+    pub const gmQuantE4m3 = gmk.gmQuantE4m3;
+    pub const gmFp8Gateup = gmk.gmFp8Gateup;
+    pub const gmFp8Down = gmk.gmFp8Down;
+    pub const gmFp8DownBf16 = gmk.gmFp8DownBf16;
+    pub const gmCombineAddBf16 = gmk.gmCombineAddBf16;
 
     pub fn gmLaunch(o: Ops, g: Gm, args: GmArgs, ticket: bool) !void {
         if (g.per_sm == 0) return error.Unsupported; // "the configuration does not fit an SM"
@@ -471,6 +495,18 @@ pub const Ops = struct {
         var a: cuda.Args = .{};
         a.add(b);
         // TF_DSV41_PF_TBO_GM_SMS: persistent CTAs on at most that many SMs; which CTA runs an item changes no bit
+        const sms = if (gm_sms_cap > 0) @min(o.sms, gm_sms_cap) else o.sms;
+        try go(g.f, o.s, .{ sms * g.per_sm, 1, 1 }, g.threads, g.smem, false, &a);
+    }
+
+    pub fn gmFp8Launch(o: Ops, g: Gm, args: GmArgs, s0: u64, s1: u64, ticket: bool) !void {
+        if (g.per_sm == 0) return error.Unsupported;
+        var b = args;
+        if (!ticket) b.ticket = 0;
+        var a: cuda.Args = .{};
+        a.add(b);
+        a.add(s0);
+        a.add(s1);
         const sms = if (gm_sms_cap > 0) @min(o.sms, gm_sms_cap) else o.sms;
         try go(g.f, o.s, .{ sms * g.per_sm, 1, 1 }, g.threads, g.smem, false, &a);
     }

@@ -20,7 +20,7 @@ constexpr int EPL = 16;             // experts a lane in the selection: E <= 512
 constexpr int KMAX = 8;             // top-k at most
 static_assert(NV % JC == 0, "whole chunks");
 
-__device__ __forceinline__ uint4 ldg_stream(const uint16_t* p) { return tf_common::ld_nc(reinterpret_cast<const uint4*>(p)); }
+__device__ __forceinline__ uint4 ldg_stream(const uint16_t* p) { return tf_common::ld_nc_evict_first(reinterpret_cast<const uint4*>(p)); }
 
 // 8 bf16 (k ascending: the low half of each word first) -> fp32, exactly
 __device__ __forceinline__ void widen8(const uint4 v, float (&f)[8]) {
@@ -85,7 +85,7 @@ __device__ __forceinline__ void prune_row(const Prune& P, int K, float (&w)[KMAX
 }
 
 // Prune pass of one selected row (lane 0); noinline so its arrays never share a live range with select_row's
-__device__ __noinline__ void prune_pass(const Prune& P, int K, int kit, int* pick, float* wts, int* psh) {
+__device__ __noinline__ void prune_pass(const Prune& P, int K, int kit, int protect, int* pick, float* wts, int* psh) {
     float wv[KMAX];
     int ip[KMAX];
 #pragma unroll
@@ -93,7 +93,7 @@ __device__ __noinline__ void prune_pass(const Prune& P, int K, int kit, int* pic
         wv[t] = t < K ? wts[t] : 0.0f;
         ip[t] = t < K ? pick[t] : 0;
     }
-    prune_row(P, K, wv, ip);
+    if (!protect) prune_row(P, K, wv, ip);
 #pragma unroll
     for (int t = 0; t < KMAX; ++t) {
         if (t >= K) break;
@@ -103,7 +103,28 @@ __device__ __noinline__ void prune_pass(const Prune& P, int K, int kit, int* pic
     }
 }
 
+__device__ __forceinline__ int atomic_add_release_gpu(int* p, int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    int old;
+    asm volatile("atom.release.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+#else
+    __threadfence();
+    return atomicAdd(p, v);
+#endif
+}
+
+__device__ __forceinline__ void fence_acq_gpu() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#else
+    __threadfence();
+#endif
+}
+
 // One row's selection by one warp (lane l holds experts l + 32 i).
+// PRE_S=true: lg already holds s = sqrt(softplus(logit)) computed in parallel across all CTAs.
+template <bool PRE_S = false>
 __device__ __forceinline__ void select_row(const float* lg, const float* __restrict__ bias, int E, int K, int slots,
                                            float scale, float eps, int kit, int* pick, float* wts, int* psh,
                                            int lane, const Prune& P) {
@@ -112,8 +133,9 @@ __device__ __forceinline__ void select_row(const float* lg, const float* __restr
     for (int i = 0; i < EPL; ++i) {
         const int e = lane + 32 * i;
         if (e < E) {
-            s[i] = __fsqrt_rn(softplus(__ldcg(lg + e)));
-            ch[i] = __fadd_rn(s[i], bias[e]);
+            const float lv = __ldcg(lg + e);
+            s[i] = PRE_S ? lv : __fsqrt_rn(softplus(lv));
+            ch[i] = __fadd_rn(s[i], __ldg(bias + e));
         } else {
             s[i] = 0.0f;
             ch[i] = -INFINITY;
@@ -170,6 +192,7 @@ struct Args {
     int R, E, K, slots, select;
     float scale;
     int kit;                // the routed weights rounded to fp16 (pick.kit_weights, folded)
+    int anchor_stride;      // >0: protect rows (row % anchor_stride == 0) from top-p prune (keeps kit rounding)
     int* gid;               // group != 0: upstream's group kernel folded (one row tile only): distinct ids (< GE)
     int* gcnt;              //   in id order, their count, members [., maxm] row * 32 + slot in row order, -1 after
     int* gmem;
@@ -199,9 +222,11 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
         if (e >= 0 && e < GE) atomicAdd(gc + e, 1);
     }
     __syncthreads();
+    const int sh_e = GE - 1;
+    const int sh_used = (GE > 0 && gc[sh_e] > 0) ? 1 : 0;
     const int per = (GE + T - 1) / T, lo = min(GE, tid * per), hi = min(GE, lo + per);
     int used = 0;
-    for (int e = lo; e < hi; ++e) used += gc[e] > 0;
+    for (int e = lo; e < hi; ++e) used += (e != sh_e && gc[e] > 0);
     int inc = used;                                   // inclusive scan in the warp, then over warps
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -216,15 +241,23 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
         base += w < warp ? wtot[w] : 0;
         total += wtot[w];
     }
-    int place = base + inc - used;
+    const int ntotal = total + sh_used;
+    int place = sh_used + base + inc - used;
     for (int e = lo; e < hi; ++e)
-        if (gc[e] > 0) {
+        if (e != sh_e && gc[e] > 0) {
             a.gid[place] = e;
             gpl[e] = place;
             cpl[place] = gc[e];
             ++place;
         }
-    if (tid == 0) a.gcnt[0] = total;
+    if (tid == 0) {
+        if (sh_used) {
+            a.gid[0] = sh_e;
+            gpl[sh_e] = 0;
+            cpl[0] = gc[sh_e];
+        }
+        a.gcnt[0] = ntotal;
+    }
     __syncthreads();
     for (int i = tid; i < n; i += T) {               // rank of pick i among its expert's picks: row order
         const int e = psh[i];
@@ -233,30 +266,31 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
         for (int q = 0; q < i; ++q) rank += psh[q] == e;
         if (rank < a.maxm) a.gmem[(size_t)gpl[e] * a.maxm + rank] = (i / a.slots) * 32 + i % a.slots;
     }
-    for (int q = tid; q < total * a.maxm; q += T)
+    for (int q = tid; q < ntotal * a.maxm; q += T)
         if (q % a.maxm >= cpl[q / a.maxm]) a.gmem[q] = -1;
 }
 
 // Fused tail: the row tile's last CTA selects its rows, groups them (GROUP), resets the counter; sh: TAIL_INTS ints
-template <int NW, bool GROUP>
+template <int NW, bool GROUP, bool PRE_S = false>
 __device__ __forceinline__ void tail(const Args& a, int r0, int nr, int tid, int* sh) {
     __shared__ int last_sh;
     int* psh = sh;
     const int lane = tid & 31, warp = tid >> 5;
-    __threadfence();                                 // this CTA's logits visible device-wide before its arrival
-    __syncthreads();                                 // (also: every thread is past the main loop's shared memory)
-    if (tid == 0) last_sh = atomicAdd(a.cnt + blockIdx.y, 1) == (int)gridDim.x - 1;
+    __syncthreads();                                 // every thread is past the main loop's shared memory
+    if (tid == 0) last_sh = atomic_add_release_gpu(a.cnt + blockIdx.y, 1) == (int)gridDim.x - 1;
     __syncthreads();
     if (!last_sh) return;
-    __threadfence();
+    fence_acq_gpu();
     for (int r = warp; r < nr; r += NW)
-        select_row(a.lg + (size_t)(r0 + r) * a.E, a.bias, a.E, a.K, a.slots, a.scale, a.eps, a.kit,
-                   a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots, psh + r * a.slots, lane,
-                   a.prune);
+        select_row<PRE_S>(a.lg + (size_t)(r0 + r) * a.E, a.bias, a.E, a.K, a.slots, a.scale, a.eps, a.kit,
+                          a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots, psh + r * a.slots, lane,
+                          a.prune);
     if (a.prune.on && lane == 0)                    // the rule, then the kit rounding (each lane 0: its own rows)
-        for (int r = warp; r < nr; r += NW)
-            prune_pass(a.prune, a.K, a.kit, a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots,
+        for (int r = warp; r < nr; r += NW) {
+            const int prot = (a.anchor_stride > 0 && ((r0 + r) % a.anchor_stride == 0)) ? 1 : 0;
+            prune_pass(a.prune, a.K, a.kit, prot, a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots,
                        psh + r * a.slots);
+        }
     if (GROUP && a.group) {
         __syncthreads();
         group_rows<NW>(a, psh, sh + TAIL_INTS, tid);
@@ -458,6 +492,7 @@ void dsv41_rg_route_cuda(const at::Tensor& X, const at::Tensor& W, const at::Ten
     a.R = (int)R; a.E = (int)E; a.K = (int)K; a.slots = (int)slots; a.select = select ? 1 : 0;
     a.scale = (float)scale;
     a.kit = kit ? 1 : 0;
+    a.anchor_stride = 0;
     a.group = group ? 1 : 0;
     a.gid = group ? gid.data_ptr<int>() : nullptr;
     a.gcnt = group ? gcnt.data_ptr<int>() : nullptr;
@@ -516,3 +551,30 @@ template __global__ void dsv41_rg::narrow_kernel<16, 1>(const dsv41_rg::Args);
 template __global__ void dsv41_rg::narrow_kernel<16, 2>(const dsv41_rg::Args);
 template __global__ void dsv41_rg::narrow_kernel<16, 4>(const dsv41_rg::Args);
 template __global__ void dsv41_rg::narrow_kernel<16, 8>(const dsv41_rg::Args);
+// 0064 + 0113: Dedicated narrow-only specializations eliminating dead-row slots at R=3,5,6,9,10,12.
+template __global__ void dsv41_rg::narrow_kernel<3, 4>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<5, 8>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<6, 8>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<9, 2>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<10, 2>(const dsv41_rg::Args);
+template __global__ void dsv41_rg::narrow_kernel<12, 2>(const dsv41_rg::Args);
+
+// 0112 (TF_DSV41_PF_ROUTER_TC): select top-K (and optional prune) from precomputed fp32 logits (1 warp/row, 8 rows/CTA).
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_router_select_logits(const dsv41_rg::Args a) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = (int)blockIdx.x * 8 + warp;
+    if (r >= a.R) return;
+    int psh[dsv41_rg::KMAX + 1];
+    int* pk = a.pick + (size_t)r * a.slots;
+    float* wt = a.wts + (size_t)r * a.slots;
+    dsv41_rg::select_row(a.lg + (size_t)r * a.E, a.bias, a.E, a.K, a.slots,
+                         a.scale, a.eps, a.kit, pk, wt, psh, lane, a.prune);
+    if (a.prune.on && lane == 0) {
+        const int prot = (a.anchor_stride > 0 && (r % a.anchor_stride == 0)) ? 1 : 0;
+        dsv41_rg::prune_pass(a.prune, a.K, a.kit, prot, pk, wt, psh);
+    }
+}
+
+#include "engram_fp8.cuh"

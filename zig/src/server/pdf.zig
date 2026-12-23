@@ -114,7 +114,7 @@ pub fn noteImagePart(cx: *Cx, part: Value, max_images: u32, budget: *Budget) err
     var scratch: Cx = .{ .a = cx.a };
     const bytes = images.dataBytes(&scratch, url) catch return;
     if (budget.pdf_pages_used > 0 and budget.encoded_bytes + bytes.len > images.max_request_bytes)
-        return cx.refuse("the request's images exceed 20 MB encoded");
+        return cx.refuse(images.request_bytes_error);
     budget.encoded_bytes +|= bytes.len;
 }
 
@@ -207,12 +207,12 @@ pub const min_side: u32 = 28;
 pub const max_side: u32 = 2048;
 pub const max_dpi: u32 = 144;
 
-/// Chat caps: 32 MP, 20 MB encoded, 10 MB a page and `max_images` images (0: no cap); a renderer failure is a 400.
+/// Chat caps: 32 MP, chat image byte limits and `max_images` images (0: no cap); a renderer failure is a 400.
 pub fn chatCaps(max_images: u32) Caps {
     return .{ .request_pixels = max_request_pixels, .request_bytes = images.max_request_bytes, .page_bytes = images.max_image_bytes, .max_images = max_images, .infra = .request };
 }
 
-/// An OCR call's caps for `pages` pages: 2048 px a side and 10 MB each, no image cap; a renderer failure is a 500.
+/// An OCR call's caps for `pages` pages: 2048 px a side and the per-image byte limit each, no image cap; a renderer failure is a 500.
 pub fn ocrCaps(pages: u32) Caps {
     return .{ .request_pixels = @as(u64, pages) * max_side * max_side, .request_bytes = @as(usize, pages) * images.max_image_bytes, .page_bytes = images.max_image_bytes, .max_images = 0, .infra = .server };
 }
@@ -559,6 +559,19 @@ test "pdf pages: a client that left while queued for the renderer gets Cancelled
     try std.testing.expectEqualStrings(chat_cx.message, here_cx.message);
     try std.testing.expectEqual(chat_cx.kind, here_cx.kind);
     try std.testing.expectEqual(Budget{}, budget);
+}
+
+test "HTTP limits: mixed PDF pages and image parts share the chat byte cap" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const part = (try json.parse(a, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:,a\"}}")).ok;
+    var cx: Cx = .{ .a = a };
+    var budget: Budget = .{ .pdf_pages_used = 1, .encoded_bytes = (128 << 20) - 1 };
+    try noteImagePart(&cx, part, 4, &budget);
+    try std.testing.expectEqual(@as(usize, 128 << 20), budget.encoded_bytes);
+    try std.testing.expectError(error.Refused, noteImagePart(&cx, part, 4, &budget));
+    try std.testing.expectEqualStrings("the request's images exceed 128 MB encoded", cx.message);
 }
 
 test "HTTP limits: normalization refuses the fifth direct image before decoding its data URL" {

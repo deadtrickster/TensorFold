@@ -134,9 +134,16 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     };
     var input: chat.Input = .{ .fields = undefined, .format = format, .execution_witness = try @import("witness_reply.zig").asked(srv, cx, body) };
     if (is_chat) {
-        input.messages = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
+        const raw_msgs = if (srv.info.vision) |v| (try @import("video_sidecar.zig").expand(cx, body.get("messages"), v)) orelse body.get("messages") else body.get("messages");
+        input.messages = try messages.normalizeWith(cx, raw_msgs, "system", srv.needs_user_after_tool, srv.media());
         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
-        input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, body.get("tools"), body.get("tool_choice")) else try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
+        const req_tools = body.get("tools");
+        const req_choice = body.get("tool_choice");
+        input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, req_tools, req_choice) else try tool_specs.active(cx, req_tools, req_choice);
+        if (tool_specs.choiceDisables(req_choice)) {
+            input.prompt_tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").rendered(cx, req_tools, req_choice) else try tool_specs.rendered(cx, req_tools, req_choice);
+        }
+        input.prediction = parsePrediction(cx.a, body.get("prediction"));
     } else if (body.get("messages")) |m| if (m == .array and m.array.len > 0) {
         input.messages = try messages.normalizeWith(cx, m, "system", srv.needs_user_after_tool, srv.media());
     };
@@ -170,6 +177,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     if (thinking.clear) |c| try sampling.put(cx.a, "clear_thinking", .{ .bool = c });
     if (body.get("chat_template_kwargs")) |k| if (k.get("hidden_tools")) |h| if (h == .array) try sampling.put(cx.a, "hidden_tools", h);
     input.fields = .{ .object = sampling };
+    input.requested_effort = thinking.raw_effort;
     input.explicit_off = client_thinking and !(thinking.enable orelse true);
     if (body.get("handover")) |hv| input.scope = try @import("handover_routes.zig").scopeOf(srv, cx, hv);
     const streamed = if (body.get("stream")) |s| s.truthy() else false;
@@ -198,13 +206,48 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     };
 }
 
-/// The chat or completion reply to ``raw`` (already decoded), written to ``out``.
-pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value) void {
-    runNamed(srv, a, out, gone, is_chat, raw, null, true, false);
+/// Parse OpenAI `prediction`: `{"type": "content", "content": "..." | [{"type": "text", "text": "..."}]}` (0072).
+/// Malformed or oversized (>4 MiB) predictions are silently ignored.
+fn parsePrediction(a: Allocator, raw: ?Value) []const []const u8 {
+    const obj = raw orelse return &.{};
+    if (obj != .object) return &.{};
+    const kind = obj.get("type") orelse return &.{};
+    if (kind != .string or !std.mem.eql(u8, kind.string, "content")) return &.{};
+    const content = obj.get("content") orelse return &.{};
+    const max_bytes: usize = 4 * 1024 * 1024;
+    switch (content) {
+        .string => |s| {
+            if (s.len == 0 or s.len > max_bytes) return &.{};
+            const one = a.alloc([]const u8, 1) catch return &.{};
+            one[0] = s;
+            return one;
+        },
+        .array => |arr| {
+            var parts: std.ArrayList([]const u8) = .empty;
+            var total: usize = 0;
+            for (arr) |item| {
+                if (item != .object) continue;
+                const itype = item.get("type") orelse continue;
+                if (itype != .string or !std.mem.eql(u8, itype.string, "text")) continue;
+                const txt = item.get("text") orelse continue;
+                if (txt != .string or txt.string.len == 0) continue;
+                if (total + txt.string.len > max_bytes) break;
+                parts.append(a, txt.string) catch break;
+                total += txt.string.len;
+            }
+            return parts.items;
+        },
+        else => return &.{},
+    }
 }
 
-/// ``run`` for a route whose client named the grammar field (Responses' text.format, Messages' output_config.format).
-pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value, format: ?[]const u8, client_thinking: bool, skip_request_log: bool) void {
+/// The chat or completion reply to ``raw`` (already decoded), written to ``out``.
+pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value) void {
+    runNamed(srv, a, out, gone, is_chat, raw, null, true, false, true);
+}
+
+/// ``run`` for a named grammar field (Responses, Messages); `own_route`: the client called chat/completions itself.
+pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value, format: ?[]const u8, client_thinking: bool, skip_request_log: bool, own_route: bool) void {
     const field: []const u8 = if (is_chat) "messages" else "prompt";
     const id = ids.make(a, if (is_chat) "chatcmpl-" else "cmpl-", 32) catch return;
     gone.conn.id = id;
@@ -243,7 +286,7 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
     if (p.choices > 1) return @import("choices.zig").run(srv, a, observed, gone, is_chat, p, raw);
     if (srv.config.journal != null or srv.config.request_log_replies) p.input.trace = &trace;
     const turn = cortheon.begin(srv, a, raw, id, is_chat, &p.input);
-    var r: Run = .{ .srv = srv, .a = a, .out = observed, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds(), .turn = turn, .call_ids = .{ .key = &srv.tool_ids, .body = raw } };
+    var r: Run = .{ .srv = srv, .a = a, .out = observed, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds(), .turn = turn, .call_ids = .{ .key = &srv.tool_ids, .body = raw }, .withhold_cut_call = own_route };
     if (p.stream) r.stream(gone, field) else r.whole(gone, field);
 }
 
@@ -267,6 +310,7 @@ pub const Run = struct {
     turn: ?*cortheon.Turn = null, // --cortheon's work on this request
     call_ids: ids.Calls, // the reply's tool-call ids, from this request (openai_calls.zig)
     warm: bool = true, // the next turn prefills from this reply (one of n choices: choice 0's alone)
+    withhold_cut_call: bool = false, // the whole reply drops a cut call whose arguments do not parse (openai_calls.zig)
 
     fn chunk(r: *Run, delta: ?Value, finish: ?[]const u8) Allocator.Error!Value {
         const a = r.a;
@@ -510,7 +554,7 @@ pub const Run = struct {
 
     pub fn stream(r: *Run, gone: Gone, field: []const u8) void {
         const a = r.a;
-        const tools = r.plan.input.tools.len > 0;
+        const tools = r.plan.input.tools.len > 0 or r.plan.input.suppressesTools();
         var cx: Cx = .{ .a = a };
         // Context-window refusals stay streamed unless TF_CONTEXT_LENGTH_HTTP asks for 400; others keep their status.
         var compaction: ?compact.Stamp = null;

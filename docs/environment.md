@@ -567,7 +567,7 @@ The trace does not reset these counters. Null physical fields and incomplete/eve
 ### DeepSeek V4.1 runtime settings
 
 These settings are checked when the DeepSeek family opens, before assets or GPU resources.
-The parser treats unset or blank text as absent, except the stall timeout, draft-graph maximum/group, graph cache maximum/growth controls and session residency/staging controls, whose current readers refuse blank; graph bucket/rows use the reader-specific rules below.
+The parser treats unset or blank text as absent, except the stall timeout, draft-graph maximum/group, graph cache maximum/growth controls, the host program limit and session residency/staging controls, whose current readers refuse blank; graph bucket/rows use the reader-specific rules below.
 Readers retain their own defaults and presence checks: blank `TF_DSV41_LOOKUP` disables lookup, and presence readers see the original text.
 `TF_DSV41_BOOT_MEASURED` retains its legacy fallback to automatic selection for unrecognized text.
 Paths keep each reader's original trimming; control characters are refused without printing the path.
@@ -604,6 +604,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
 | `TF_DSV41_ENGRAM_GATE_TIMEOUT_S` | a finite number from 0 to 9223372036 (default 30) |
 | `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 300) |
 | `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
+| `TF_DSV41_PROGRAMS_MAX` | a whole host-program maximum per cache (row and decode) from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited; blank refused) |
 | `TF_DSV41_GRAPH_BUCKET` | a whole count 1..4294967295 (default 2048); graph capture refuses blank and padded text, while draft pricing trims text and treats blank as unset |
 | `TF_DSV41_GRAPH_BUCKET_GROW` | a finite graph bucket growth factor from 1 to 16 (unset: 1.25; blank refused) |
 | `TF_DSV41_GRAPH_ROWS_MAX` | a whole count 0..18446744073709551615 (default 64); graph capture requires 1–64 and refuses blank and padded text, while draft pricing trims text, treats blank as unset and clamps to 1–64 |
@@ -637,6 +638,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
 | `TF_DSV41_SESSION_RESIDENT_GIB` | a finite nonnegative idle-resident byte budget in GiB up to 17179869183 (unset: unlimited; 0: none idle; blank refused) |
 | `TF_SESSIONS_DISK_URING` | 0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring) |
 | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
+| `TF_DSV41_SESSION_MARKS` | 0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0) |
 | `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
 | `TF_DSV41_GM_GU2` | 0 or 1 |
 | `TF_DSV41_PF_4K` | 0 or 1 |

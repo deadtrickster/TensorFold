@@ -225,6 +225,125 @@ pub const Wc = extern struct {
 
 pub const GidEntry = extern struct { gid: Gid, gid_index: u32, port_num: u32, gid_type: u32, ndev_ifindex: u32 };
 
+/// Thread domain handle for single-threaded QP/CQ ownership (rdma-core extended verbs).
+pub const Td = opaque {};
+pub const TdInitAttr = extern struct { comp_mask: u32 = 0 };
+
+pub const ParentDomainInitAttr = extern struct {
+    pd: *Pd,
+    td: ?*Td = null,
+    comp_mask: u32 = 0,
+    alloc: ?*const anyopaque = null,
+    free: ?*const anyopaque = null,
+    pd_context: ?*anyopaque = null,
+};
+
+pub const CqInitAttrEx = extern struct {
+    cqe: u32,
+    cq_context: ?*anyopaque = null,
+    channel: ?*anyopaque = null,
+    comp_vector: u32 = 0,
+    wc_flags: u64 = 0,
+    comp_mask: u32 = 0,
+    flags: u32 = 0,
+    parent_domain: ?*Pd = null,
+};
+
+/// Prefix of struct ibv_cq_ex matches struct ibv_cq (ibv_cq_ex_to_cq casts at offset 0).
+pub const CqEx = extern struct {
+    context: *Context,
+    channel: ?*anyopaque,
+    cq_context: ?*anyopaque,
+    handle: u32,
+    cqe: c_int,
+    mutex: platform.c.pthread_mutex_t,
+    cond: platform.c.pthread_cond_t,
+    comp_events_completed: u32,
+    async_events_completed: u32,
+};
+
+pub const RxHashConf = extern struct {
+    rx_hash_function: u8 = 0,
+    rx_hash_key_len: u8 = 0,
+    rx_hash_key: ?[*]u8 = null,
+    rx_hash_fields_mask: u64 = 0,
+};
+
+pub const QpInitAttrEx = extern struct {
+    qp_context: ?*anyopaque = null,
+    send_cq: *Cq,
+    recv_cq: *Cq,
+    srq: ?*anyopaque = null,
+    cap: QpCap,
+    qp_type: c_int,
+    sq_sig_all: c_int = 0,
+    comp_mask: u32 = 0,
+    pd: ?*Pd = null,
+    xrcd: ?*anyopaque = null,
+    create_flags: u32 = 0,
+    max_tso_header: u16 = 0,
+    rwq_ind_tbl: ?*anyopaque = null,
+    rx_hash_conf: RxHashConf = .{},
+    source_qpn: u32 = 0,
+    send_ops_flags: u64 = 0,
+};
+
+pub const QpEx = extern struct {
+    qp_base: Qp,
+    comp_mask: u64,
+    wr_id: u64,
+    wr_flags: c_uint,
+    wr_atomic_cmp_swp: ?*const anyopaque,
+    wr_atomic_fetch_add: ?*const anyopaque,
+    wr_bind_mw: ?*const anyopaque,
+    wr_local_inv: ?*const anyopaque,
+    wr_rdma_read: ?*const anyopaque,
+    wr_rdma_write: *const fn (qp: *QpEx, rkey: u32, remote_addr: u64) callconv(.c) void,
+    wr_rdma_write_imm: ?*const anyopaque,
+    wr_send: ?*const anyopaque,
+    wr_send_imm: ?*const anyopaque,
+    wr_send_inv: ?*const anyopaque,
+    wr_send_tso: ?*const anyopaque,
+    wr_set_ud_addr: ?*const anyopaque,
+    wr_set_xrc_srqn: ?*const anyopaque,
+    wr_set_inline_data: *const fn (qp: *QpEx, addr: *anyopaque, length: usize) callconv(.c) void,
+    wr_set_inline_data_list: ?*const anyopaque,
+    wr_set_sge: *const fn (qp: *QpEx, lkey: u32, addr: u64, length: u32) callconv(.c) void,
+    wr_set_sge_list: ?*const anyopaque,
+    wr_start: *const fn (qp: *QpEx) callconv(.c) void,
+    wr_complete: *const fn (qp: *QpEx) callconv(.c) c_int,
+    wr_abort: *const fn (qp: *QpEx) callconv(.c) void,
+    wr_atomic_write: ?*const anyopaque,
+    wr_flush: ?*const anyopaque,
+};
+
+/// rdma-core struct verbs_context grows upward before `sz` and `context`.
+/// Negative byte offsets from `&vctx->context` are stable across rdma-core versions.
+pub const verbs_abi_extended: usize = std.math.maxInt(usize);
+pub const ctx_off = struct {
+    pub const sz: usize = 8;
+    pub const create_qp_ex: usize = 56;
+    pub const create_cq_ex: usize = 120;
+    pub const alloc_td: usize = 192;
+    pub const dealloc_td: usize = 200;
+    pub const alloc_parent_domain: usize = 208;
+};
+
+/// Resolves an extended verb from `verbs_context` (Linux rdma-core `verbs_get_ctx_op` equivalent).
+pub fn verbsCtxOp(comptime Fn: type, ctx: *Context, comptime neg_off: usize) ?Fn {
+    if (@import("builtin").os.tag != .linux) return null;
+    if (ctx.abi_compat != @as(?*anyopaque, @ptrFromInt(verbs_abi_extended))) return null;
+    const base = @intFromPtr(ctx);
+    const sz = @as(*const usize, @ptrFromInt(base - ctx_off.sz)).*;
+    if (sz < neg_off + @sizeOf(Context)) return null;
+    return @as(*const ?Fn, @ptrFromInt(base - neg_off)).*;
+}
+
+pub const cq_init_attr_mask_pd: u32 = 1 << 1;
+pub const qp_init_attr_pd: u32 = 1 << 0;
+pub const qp_init_attr_send_ops_flags: u32 = 1 << 6;
+pub const qp_ex_with_rdma_write: u64 = 1 << 0;
+
 pub const port_active = 4;
 pub const link_thunderbolt = 100;
 pub const qpt_rc = 2;
@@ -303,4 +422,34 @@ test "the ABI matches verbs.h" {
     try t.expectEqual(48, @sizeOf(Wc));
     try t.expectEqual(36, @offsetOf(Wc, "wc_flags"));
     try t.expectEqual(32, @sizeOf(GidEntry));
+}
+
+test "extended verbs ABI matches Linux rdma-core verbs.h" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 4), @sizeOf(TdInitAttr));
+    try t.expectEqual(@as(usize, 48), @sizeOf(ParentDomainInitAttr));
+    try t.expectEqual(@as(usize, 0), @offsetOf(ParentDomainInitAttr, "pd"));
+    try t.expectEqual(@as(usize, 8), @offsetOf(ParentDomainInitAttr, "td"));
+    try t.expectEqual(@as(usize, 16), @offsetOf(ParentDomainInitAttr, "comp_mask"));
+    try t.expectEqual(@as(usize, 56), @sizeOf(CqInitAttrEx));
+    try t.expectEqual(@as(usize, 40), @offsetOf(CqInitAttrEx, "comp_mask"));
+    try t.expectEqual(@as(usize, 48), @offsetOf(CqInitAttrEx, "parent_domain"));
+    try t.expectEqual(@as(usize, 136), @sizeOf(QpInitAttrEx));
+    try t.expectEqual(@as(usize, 60), @offsetOf(QpInitAttrEx, "comp_mask"));
+    try t.expectEqual(@as(usize, 64), @offsetOf(QpInitAttrEx, "pd"));
+    try t.expectEqual(@as(usize, 128), @offsetOf(QpInitAttrEx, "send_ops_flags"));
+    try t.expectEqual(@sizeOf(Qp), @offsetOf(QpEx, "comp_mask"));
+    if (builtin.cpu.arch == .aarch64 and builtin.abi.isGnu()) {
+        try t.expectEqual(@as(usize, 368), @sizeOf(QpEx));
+        try t.expectEqual(@as(usize, 176), @offsetOf(QpEx, "wr_id"));
+        try t.expectEqual(@as(usize, 184), @offsetOf(QpEx, "wr_flags"));
+        try t.expectEqual(@as(usize, 232), @offsetOf(QpEx, "wr_rdma_write"));
+        try t.expectEqual(@as(usize, 296), @offsetOf(QpEx, "wr_set_inline_data"));
+        try t.expectEqual(@as(usize, 312), @offsetOf(QpEx, "wr_set_sge"));
+        try t.expectEqual(@as(usize, 328), @offsetOf(QpEx, "wr_start"));
+        try t.expectEqual(@as(usize, 336), @offsetOf(QpEx, "wr_complete"));
+        try t.expectEqual(@as(usize, 344), @offsetOf(QpEx, "wr_abort"));
+    }
 }

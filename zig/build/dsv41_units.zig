@@ -36,6 +36,7 @@ pub const units = [_]cuda_build.Kernel{
 pub const optional = [_]cuda_build.Kernel{
     .{ .name = "dsv41_sampling", .src = "deepseek_v41/sampling", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "dsv41_lin2", .src = "exl3_block/lin2", .min_sm = 90, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+    .{ .name = "dsv41_x3gm_fp8", .src = "exl3_block/x3gm_fp8", .min_sm = 89, .flags = &.{"-O3"} },
 };
 
 /// The release-format set (release_fp8 checkpoints): sm_121a's block-scaled mma only, IEEE glue arithmetic.

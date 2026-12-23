@@ -93,6 +93,113 @@ fn layersOf(cfg: *const Config, l: *Layers) !void {
     l.dec = l.all[d..];
 }
 
+test "DeepSeek strict env: native prefill masks both images and routes the separator as text on each rank" {
+    const env = @import("sys").env;
+    const images = @import("image_opts.zig");
+    const pf = @import("forward_prefill.zig");
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_IMAGES", "native", 1));
+    defer _ = env.unsetenv("TF_DSV41_IMAGES");
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_BIAS_VL", "1", 1));
+    defer _ = env.unsetenv("TF_DSV41_BIAS_VL");
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_BRANCHES", "0", 1));
+    defer _ = env.unsetenv("TF_DSV41_BRANCHES");
+    _ = env.unsetenv("TF_DSV41_LAYER_HASH");
+    // BRANCHES=0 above: an exported two-stream knob would refuse the forward's options (BadKnob), not test the fix
+    _ = env.unsetenv("TF_DSV41_PF_TBO");
+    _ = env.unsetenv("TF_DSV41_PF_OVERLAP");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(a);
+    // Two 13x13 grids including their delimiters, one separator token and text on either side.
+    var ids: [393]u32 = @splat(7);
+    for (0..184) |i| {
+        ids[2 + i] = images.VBASE + @as(u32, @intCast(i));
+        ids[187 + i] = images.VBASE + 184 + @as(u32, @intCast(i));
+    }
+    for ([_]u32{ 0, 1 }) |rank| {
+        var base = options();
+        base.rank = rank;
+        var f = @import("forward.zig").Forward.init(a, &cfg, &w, base, undefined, undefined);
+        var state: pf.State = .{};
+        f.prefill_state = &state;
+        try @import("serve_knobs_apply.zig").apply(&f, a, testing.io, rank);
+        const seg = images.segmentOptions(&f, &ids);
+        try testing.expect(seg.image_keep);
+        try testing.expectEqual(@as(i64, 368), seg.image_rows);
+        try testing.expectEqual(f.opts, images.segmentOptions(&f, &.{ 7, 8, 9 }));
+        var plan: buffers.Plan = .{ .a = a };
+        try pf.planPrograms(&f, &plan, 512, &.{ 0, 1 });
+        try testing.expect(plan.sizes.contains("w.engram.keep") and plan.sizes.contains("w.mpos64"));
+        try testing.expect(plan.weights.contains("L1.moe.bias_vl"));
+        const cs = try bp.emitPrefill(a, &cfg, &w, seg, &.{1}, ids.len, 0, false);
+        var routes: usize = 0;
+        var masked = false;
+        for (cs) |c| {
+            if (std.mem.eql(u8, c.name, "_fuse_dec")) masked = named(c, "HAS_KEEP").?.b;
+            if (std.mem.eql(u8, c.name, "tf_dsv41_glue_v1.engram_fuse_dec")) masked = (c.args[5].arg == .t) and c.args[11].arg.b;
+            if (!std.mem.eql(u8, c.name, "tf_dsv41_router_gemv_v2.route")) continue;
+            try testing.expectEqualStrings(if (routes == 0) "L1.moe.bias_vl" else "L1.moe.bias", c.args[2].arg.t.role.weight);
+            try testing.expectEqual(@as(i64, if (routes == 0) 368 else 25), c.args[0].arg.t.shape[0]);
+            routes += 1;
+        }
+        try testing.expect(masked and routes == 2);
+    }
+}
+
+test "TF_DSV41_CUDA_FUSE_DEC switches Engram epilogue between native CUDA and Triton _fuse_dec" {
+    const env = @import("sys").env;
+    const pf = @import("forward_prefill.zig");
+    _ = env.unsetenv("TF_DSV41_CUDA_FUSE_DEC");
+    defer _ = env.unsetenv("TF_DSV41_CUDA_FUSE_DEC");
+    _ = env.unsetenv("TF_DSV41_LAYER_HASH");
+    _ = env.unsetenv("TF_DSV41_PF_TBO");
+    _ = env.unsetenv("TF_DSV41_PF_OVERLAP");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(a);
+    for ([_]struct { ?[*:0]const u8, bool }{ .{ null, true }, .{ "0", false }, .{ "1", true } }) |case| {
+        if (case[0]) |val| {
+            try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_CUDA_FUSE_DEC", val, 1));
+        } else {
+            _ = env.unsetenv("TF_DSV41_CUDA_FUSE_DEC");
+        }
+        var f = @import("forward.zig").Forward.init(a, &cfg, &w, options(), undefined, undefined);
+        var state: pf.State = .{};
+        f.prefill_state = &state;
+        try @import("serve_knobs_apply.zig").apply(&f, a, testing.io, 0);
+        try testing.expectEqual(case[1], f.opts.cuda_fuse_dec);
+        const want = if (case[1]) "tf_dsv41_glue_v1.engram_fuse_dec" else "_fuse_dec";
+        const other = if (case[1]) "_fuse_dec" else "tf_dsv41_glue_v1.engram_fuse_dec";
+        for ([_][]const calls.Call{
+            try block.emit(a, &cfg, &w, f.opts, &.{1}, 3, 16, false),
+            try bp.emitPrefill(a, &cfg, &w, f.opts, &.{1}, 64, 0, false),
+        }) |cs| {
+            var seen: usize = 0;
+            for (cs) |c| {
+                try testing.expect(!std.mem.eql(u8, c.name, other));
+                if (std.mem.eql(u8, c.name, want)) seen += 1;
+            }
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
+    }
+}
+
+test "TF_DSV41_ENGRAM_WKV_FP8 defaults to off (opt-in) and honors 0/1" {
+    const env = @import("sys").env;
+    const sk = @import("serve_knobs.zig");
+    _ = env.unsetenv("TF_DSV41_ENGRAM_WKV_FP8");
+    defer _ = env.unsetenv("TF_DSV41_ENGRAM_WKV_FP8");
+    try testing.expectEqual(false, try sk.engramWkvFp8(&sk.env));
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_ENGRAM_WKV_FP8", "0", 1));
+    try testing.expectEqual(false, try sk.engramWkvFp8(&sk.env));
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_ENGRAM_WKV_FP8", "1", 1));
+    try testing.expectEqual(true, try sk.engramWkvFp8(&sk.env));
+}
+
 test "a one-segment run is the one-segment program (full mode without the head, and CED's encoder pass)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

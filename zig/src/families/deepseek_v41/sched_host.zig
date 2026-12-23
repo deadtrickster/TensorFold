@@ -58,7 +58,7 @@ pub const SchedHost = struct {
     }
 
     pub fn rounds(h: *SchedHost) api.Rounds {
-        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after } };
+        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync } };
     }
 
     pub fn describe(h: *const SchedHost, buf: []u8) []const u8 {
@@ -148,7 +148,11 @@ pub const SchedHost = struct {
         const h = self(ctx);
         std.debug.assert(key == h.cur.key);
         const ss = h.gt.sessions.?;
-        const x = try ss.find(h.cur.prompt);
+        // an image prompt looks up as its target resumes it (target.zig `begin`): by its pictures' key, or its text
+        var vplan = try kv.vision_pieces.Plan.init(h.gpa, h.cur.prompt, h.cur.images, h.cur.cache_key, .{ .model = false });
+        defer vplan.deinit(h.gpa);
+        // an entry ending strictly inside one of this prompt's images is passed over (vision_pieces.findOutside)
+        const x = try ss.find(vplan.probe(h.cur.prompt), vplan.spans);
         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
     }
 
@@ -179,6 +183,7 @@ pub const SchedHost = struct {
     fn began(ctx: *anyopaque, key: usize, damaged: bool) void {
         const h = self(ctx);
         _ = h.admits.remove(key);
+        h.p.setCuts(key, h.gt.takeBegunCuts());
         if (damaged) h.p.damaged(key);
     }
 
@@ -203,6 +208,12 @@ pub const SchedHost = struct {
 
     fn after(ctx: *anyopaque, piece_s: f64, decode_s: f64) void {
         self(ctx).p.after(piece_s, decode_s);
+    }
+
+    /// Rank 0 waits for the piece's GPU work (all ranks run the leader's plan in the same order).
+    fn sync(ctx: *anyopaque) anyerror!void {
+        const h = self(ctx);
+        try h.gt.f.runner.stream.synchronize();
     }
 };
 

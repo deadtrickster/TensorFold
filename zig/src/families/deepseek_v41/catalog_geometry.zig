@@ -11,16 +11,19 @@ fn note(f: cuda.Function, threads: u32, shared: u32, cluster: u32) void {
 pub fn operators(f: dk.ops.Functions) void {
     const o = dk.ops;
     for (f.attn) |fun| note(fun, o.attn.NT, o.attn.SMEM, 1);
-    for (f.attn_split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
+    const split_ps = [_]u32{ 1, 2, 4 };
+    for (f.attn_split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(split_ps[pi]), split_ps[pi]);
     if (f.attn_part) |s| for (s.one) |fun| note(fun, o.attn.NT, o.attn.SMEM, 1);
-    if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(if (pi == 0) 1 else 4), if (pi == 0) 1 else 4);
+    if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(split_ps[pi]), split_ps[pi]);
     note(f.topk, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
     note(f.topk_b, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
     for (f.mhc) |row| for (row) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
     note(f.mhc_coef, o.mhc.NT, 0, 1);
+    note(f.mhc_proj_coef, o.mhc.NT, 0, 1);
     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);
     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+    for (f.narrow_extra, 0..) |fun, i| note(fun, o.rg.narrow_extra[i][1] * 32, 0, 1);
     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
     };
@@ -48,6 +51,23 @@ pub fn operators(f: dk.ops.Functions) void {
     };
     if (f.pick_merge) |fun| note(fun, 1024, 0, 1);
     if (f.ds_accept_rows) |fun| note(fun, 32, 0, 1);
+    // Prompt FP8 projections use 256 threads. The fused rotation path caps K at 16384.
+    if (f.pfd_quant_e4m3) |fun| note(fun, 256, 0, 1);
+    if (f.pfd_rot_quant_e4m3) |fun| note(fun, 256, 16384 * 2, 1);
+    for (f.pfd_fp8, 0..) |row, i| for (row) |value| if (value) |fun| {
+        note(fun, 256, if (i == 0) 43008 else 45056, 1);
+    };
+    inline for (.{
+        "ds_cands_part",         "ds_cands_part_anchor", "ds_markov_anchor_scores",
+        "ds_markov_scores_full", "ds_markov_pack_fp8",   "ds_markov_scores_full_fp8",
+        "vision_fill",           "image_keep",           "image_split",
+        "image_merge",           "ds_compact_final",     "iota_vis",
+    }) |name| if (@field(f, name)) |fun| {
+        note(fun, 256, 0, 1);
+    };
+    if (f.ds_cands_merge) |fun| note(fun, 512, 0, 1);
+    if (f.ds_cands_merge_markov) |fun| note(fun, 512, 0, 1);
+    if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
 }
 fn gm(f: dk.exl3.Gm) void {
     note(f.f, f.threads, f.smem, 1);
@@ -65,7 +85,7 @@ pub fn experts(f: dk.exl3.Functions) void {
     for (f.dequant) |fun| note(fun, 32, 0, 1);
     note(f.group, 1024, 49152, 1);
     note(f.group_rot, 1024, 0, 1);
-    for (f.rot_in) |fun| note(fun, 32, 0, 1);
+    for (f.rot_in) |fun| note(fun, 128, 0, 1);
     note(f.gateup_epilogue, 32, 0, 1);
     note(f.down_epilogue, 32, 0, 1);
     note(f.combine, 256, 0, 1);
@@ -95,7 +115,7 @@ pub fn dense(f: dk.dense.Functions) void {
     };
     for (f.lanes) |row| for (row, 0..) |fun, i| {
         const wk = dk.dense.lanes_cfgs[i][0];
-        note(fun, wk * 32, wk * 4096, 1);
+        note(fun, wk * 32, wk * 6144, 1);
     };
     for (f.lanes_unpack) |fun| note(fun, 32, 0, 1);
     note(f.to_lanes, 256, 0, 1);
@@ -122,6 +142,42 @@ pub fn sampling(f: dk.sampling.Functions) void {
         note(split.max, 256, 0, 1);
         note(split.sum, 256, 0, 1);
         note(split.fin, 32, 0, 1);
+    }
+    if (f.gpu_pick) |g| {
+        for ([_]cuda.Function{ g.max_fin, g.max_merge, g.gumbel_fin, g.gumbel_merge }) |fun| note(fun, 32, 0, 1);
+        note(g.gumbel_chunk, 256, 0, 1);
+        note(g.nucleus_choose, 256, 0, 1);
+    }
+    if (f.draft_chain_fn) |fun| note(fun, 128, 0, 1);
+    if (f.draft_chain_search_fn) |fun| note(fun, 256, 0, 1);
+    if (f.full_chain) |g| {
+        note(g.top2_chunk, 256, 0, 1);
+        note(g.top2_fin, 32, 0, 1);
+        note(g.top2_merge, 32, 0, 1);
+        note(g.conf_finalize, 256, 0, 1);
+    }
+    if (f.full_nuc) |g| {
+        note(g.nuc_chunk, 256, 0, 1);
+        note(g.nuc_fin, 512, 0, 1);
+        note(g.nuc_merge, 128, 0, 1);
+    }
+    if (f.nuc_fast) |g| {
+        note(g.top_part, 256, 0, 1);
+        note(g.top_merge, 512, 0, 1);
+        note(g.stats_sum, 256, 0, 1);
+        note(g.stats_fin_pack, 32, 0, 1);
+        note(g.choose_packed, 256, 0, 1);
+        if (g.top_part_bf16) |fun| note(fun, 256, 0, 1);
+        if (g.top_merge_bf16) |fun| note(fun, 512, 0, 1);
+    }
+    if (f.nuc_top3) |g| {
+        note(g.top3_chunk, 256, 0, 1);
+        note(g.mass_chunk, 256, 0, 1);
+        for ([_]cuda.Function{ g.top3_fin, g.top3_merge, g.mass_fin, g.certify }) |fun| note(fun, 32, 0, 1);
+    }
+    if (f.emc) |g| {
+        for ([_]cuda.Function{ g.stats_max, g.stats_sum, g.gumbel_chunk, g.nucleus_choose_packed }) |fun| note(fun, 256, 0, 1);
+        note(g.stats_fin, 32, 0, 1);
     }
 }
 /// The release projections at their staged tiles' threads and shared bytes, the warp tiles and the glue.

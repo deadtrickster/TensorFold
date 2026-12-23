@@ -107,7 +107,9 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
     const xg = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, 0);
     const xu = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, P * D * 2);
     const xd = try e.view(.{ .buf = "s.ex.xg" }, .f16, &.{ P, I }, &.{ I, 1 }, 0);
-    const y = try e.view(.{ .buf = "s.ex.z" }, .f32, &.{ P, D }, &.{ D, 1 }, 0);
+    const use_bf16_y = e.o.pf_moe_bf16_y and e.o.gm_v2 != .off and e.cfg.shared_experts > 0 and @rem(D, 4) == 0 and P >= 64 and (I & 63) == 0 and (D & 127) == 0;
+    const y_dtype: calls.Dt = if (use_bf16_y) .bf16 else .f32;
+    const y = try e.view(.{ .buf = "s.ex.z" }, y_dtype, &.{ P, D }, &.{ D, 1 }, 0);
     try e.ext("tf_dsv41_x3gm_v1.rot", &.{
         x,           .{ .i = D }, pk,          try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
         xg,          xu,          .{ .i = D }, .{ .i = topk },                                        .{ .i = P },
@@ -189,7 +191,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
                 try finishMoeOutput(
                     e,
                     null,
-                    try rowsOf(e, y, .f32, r[0] * topk, m * topk, D),
+                    try rowsOf(e, y, y_dtype, r[0] * topk, m * topk, D),
                     try rowsOf(e, w6, .f32, r[0], m, topk),
                     yr,
                     try rowsOf(e, part, .bf16, r[0], m, D),
@@ -245,19 +247,42 @@ pub fn engram(s: *Seg, L: u32) !void {
     const kv = try e.buf("L.engram.kv", .{}, .bf16, &.{ n, N });
     const rws = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
     try e.glue("engram_rows", &.{ rws, .{ .i = L } });
-    try s.proj(try e.fmt("L{d}.engram.wkv", .{L}), .strips, rws, K, N, kv);
+    const wkv = try e.fmt("L{d}.engram.wkv", .{L});
+    if (e.o.engram_wkv_shard and e.o.world > 1 and e.w.plain(wkv)) {
+        const N_local: i64 = (try @import("partition.zig").share(@intCast(N), e.o.rank, e.o.world)).len;
+        const kv_part = try e.view(.{ .buf = "L.engram.kv" }, .bf16, &.{ n, N_local }, &.{ N_local, 1 }, 0);
+        const chunk: i64 = @min(n, 256);
+        const kv_recv = try e.buf("L.engram.kv_recv", .{}, .bf16, &.{ e.o.world, chunk, N_local });
+        try e.plain(.{ .w = wkv, .x = rws, .y = kv_part, .k = @intCast(K), .n = @intCast(N_local) });
+        if (s.short and e.o.l2pf_engram_late) try e.prefetchX(L);
+        try e.glue("engram_wkv_gather", &.{ kv_part, kv_recv, kv });
+    } else {
+        try s.proj(wkv, .strips, rws, K, N, kv);
+        if (s.short and e.o.l2pf_engram_late) try e.prefetchX(L);
+    }
     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
     // image positions (TF_DSV41_IMAGES=native): the gate times vision.window's keep (0 there)
     const keep: ?Arg = if (e.o.image_keep) try e.buf("w.engram.keep", .{}, .f32, &.{n}) else null;
     if (keep) |k| try e.glue("image_keep", &.{k});
-    try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
-        .{ .name = "X", .arg = try e.streams() },                              .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
-        .{ .name = "KV", .arg = kv },                                          .{ .name = "kv_stride", .arg = .{ .i = N } },
-        .{ .name = "QK", .arg = qk },                                          .{ .name = "KEEP", .arg = keep orelse qk },
-        .{ .name = "GATE", .arg = qk },                                        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },
-        .{ .name = "clamp", .arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) } }, .{ .name = "sqrt_d", .arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) } },
-        .{ .name = "D", .arg = .{ .i = D } },                                  .{ .name = "BK", .arg = .{ .i = 64 } },
-        .{ .name = "UB", .arg = .{ .i = 1024 } },                              .{ .name = "HAS_KEEP", .arg = .{ .b = keep != null } },
-        .{ .name = "HAS_GATE", .arg = .{ .b = false } },
-    });
+    const x = try e.streams();
+    const eps: Arg = .{ .f = E.dec(e.cfg.eps) };
+    const clamp: Arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) };
+    const sqrt_d: Arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) };
+    if (e.o.cuda_fuse_dec and e.cfg.hc_mult == 4 and N >= 5 * D and @rem(D, 8) == 0) {
+        try e.ext("tf_dsv41_glue_v1.engram_fuse_dec", &.{
+            x, .{ .i = 4 * D }, kv, .{ .i = N }, qk, keep orelse .none, .none,
+            eps, clamp, sqrt_d, .{ .i = D }, .{ .b = keep != null }, .{ .b = false },
+        });
+    } else {
+        try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
+            .{ .name = "X", .arg = x },         .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+            .{ .name = "KV", .arg = kv },       .{ .name = "kv_stride", .arg = .{ .i = N } },
+            .{ .name = "QK", .arg = qk },       .{ .name = "KEEP", .arg = keep orelse qk },
+            .{ .name = "GATE", .arg = qk },     .{ .name = "eps", .arg = eps },
+            .{ .name = "clamp", .arg = clamp }, .{ .name = "sqrt_d", .arg = sqrt_d },
+            .{ .name = "D", .arg = .{ .i = D } }, .{ .name = "BK", .arg = .{ .i = 64 } },
+            .{ .name = "UB", .arg = .{ .i = 1024 } }, .{ .name = "HAS_KEEP", .arg = .{ .b = keep != null } },
+            .{ .name = "HAS_GATE", .arg = .{ .b = false } },
+        });
+    }
 }

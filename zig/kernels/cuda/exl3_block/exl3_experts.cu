@@ -24,6 +24,10 @@ __global__ void __launch_bounds__(GROUP_THREADS) group_kernel(const int* __restr
     const int n = R * slots;
     for (int i = threadIdx.x; i < n; i += GROUP_THREADS) sh_pick[i] = pick[i];
     __syncthreads();
+    __shared__ int sh_used_flag;
+    if (threadIdx.x == 0) sh_used_flag = 0;
+    __syncthreads();
+    const int sh_e = E - 1;
     int cnt[GROUP_PER_THREAD];
     int used = 0;
 #pragma unroll
@@ -33,7 +37,8 @@ __global__ void __launch_bounds__(GROUP_THREADS) group_kernel(const int* __restr
         if (e < E)
             for (int i = 0; i < n; ++i) c += sh_pick[i] == e;
         cnt[q] = c;
-        used += c > 0;
+        if (e == sh_e && c > 0) sh_used_flag = 1;
+        else used += c > 0;
     }
     // exclusive scan of `used` over threads
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -45,6 +50,7 @@ __global__ void __launch_bounds__(GROUP_THREADS) group_kernel(const int* __restr
     }
     if (lane == 31) warp_tot[warp] = inc;
     __syncthreads();
+    const int sh_used = sh_used_flag;
     if (warp == 0) {
         int v = warp_tot[lane];
         int s = v;
@@ -54,20 +60,20 @@ __global__ void __launch_bounds__(GROUP_THREADS) group_kernel(const int* __restr
             if (lane >= o) s += x;
         }
         warp_tot[lane] = s - v;                                   // exclusive per warp
-        if (lane == 31) ucount[0] = s;
+        if (lane == 31) ucount[0] = s + sh_used;
     }
     __syncthreads();
-    int place = warp_tot[warp] + inc - used;
+    int place = sh_used + warp_tot[warp] + inc - used;
 #pragma unroll
     for (int q = 0; q < GROUP_PER_THREAD; ++q) {
         if (cnt[q] == 0) continue;
         const int e = threadIdx.x * GROUP_PER_THREAD + q;
-        uids[place] = e;
+        const int dst = (e == sh_e) ? 0 : place++;
+        uids[dst] = e;
         int j = 0;
         for (int i = 0; i < n && j < maxm; ++i)
-            if (sh_pick[i] == e) members[place * maxm + j++] = (i / slots) * 32 + (i % slots);
-        for (; j < maxm; ++j) members[place * maxm + j] = -1;
-        ++place;
+            if (sh_pick[i] == e) members[dst * maxm + j++] = (i / slots) * 32 + (i % slots);
+        for (; j < maxm; ++j) members[dst * maxm + j] = -1;
     }
 }
 
@@ -89,25 +95,98 @@ template <typename T> __device__ __forceinline__ float to_f(T v);
 template <> __device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
 template <> __device__ __forceinline__ float to_f<half>(half v) { return __half2float(v); }
 
-// Program (member row, 128-block of K, matrix): Xh = fp16((x * suh) @ H) for gate and up of every routed slot.
+__device__ __forceinline__ uint2 exp_ld_u2_evict_last(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
+    uint2 r;
+    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
+                 : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol) : "memory");
+    return r;
+#else
+    return __ldg(reinterpret_cast<const uint2*>(p));
+#endif
+}
+
+__device__ __forceinline__ uint2 exp_ld_u2_nc_evict_first(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+    uint2 r;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
+                 : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol));
+    return r;
+#else
+    return __ldg(reinterpret_cast<const uint2*>(p));
+#endif
+}
+
+__device__ __forceinline__ void exp_st_u2_evict_last(void* p, uint2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
+    asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1, %2}, %3;\n"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
+#else
+    *reinterpret_cast<uint2*>(p) = v;
+#endif
+}
+
+// 0061 + 0114b: Paired gate/up expert rot_in (parallel pick+x prefetch, unsigned uniform div, L2 evict hints).
 template <typename TIN>
-__global__ void rot_in_kernel(const TIN* __restrict__ x, int x_stride, const int* __restrict__ pick,
+__global__ void __launch_bounds__(128) rot_in_kernel(const TIN* __restrict__ x, int x_stride, const int* __restrict__ pick,
                               const half* __restrict__ suh0, const half* __restrict__ suh1, half* __restrict__ out0,
                               half* __restrict__ out1, int K, int slots, int E) {
-    const int p = blockIdx.x, blk = blockIdx.y, mat = blockIdx.z;
-    const int row = p / slots;
-    const int e = pick[p];
+    const uint32_t up = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int blk = blockIdx.y * 4 + warp;
+    if (blk * 128 >= K) return;
+
+    const uint32_t uslots = static_cast<uint32_t>(slots);
+    const uint32_t row = (uslots == 7u) ? (up / 7u) : ((uslots == 4u) ? (up >> 2) : (up / uslots));
+    const int col = blk * 128 + 4 * lane;
+
+    // Issue x (independent of pick[p], always in [0, rows)) simultaneously with pick[p] to hide 1 full memory trip.
+    const uint2 xv = exp_ld_u2_evict_last(x + (size_t)row * x_stride + col);
+    const int e = pick[up];
     if (e < 0 || e >= E) return;
-    const int lane = threadIdx.x;
-    const half* suh = (mat ? suh1 : suh0) + (size_t)e * K + blk * 128 + 4 * lane;
-    const TIN* xr = x + (size_t)row * x_stride + blk * 128 + 4 * lane;
-    float v[4];
+
+    const uint2 sv0 = exp_ld_u2_nc_evict_first(suh0 + (size_t)e * K + col);
+    const uint2 sv1 = exp_ld_u2_nc_evict_first(suh1 + (size_t)e * K + col);
+
+    const TIN* xp = reinterpret_cast<const TIN*>(&xv);
+    float xf[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = to_f<TIN>(xr[j]) * __half2float(suh[j]);
-    fwht128(v, lane);
-    half* o = (mat ? out1 : out0) + (size_t)p * K + blk * 128 + 4 * lane;
+    for (int j = 0; j < 4; ++j) xf[j] = to_f<TIN>(xp[j]);
+
+    const size_t out_off = (size_t)up * K + col;
+    {
+        const half* sp = reinterpret_cast<const half*>(&sv0);
+        float v[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+        for (int j = 0; j < 4; ++j) v[j] = xf[j] * __half2float(sp[j]);
+        fwht128(v, lane);
+        half2 o0 = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
+        half2 o1 = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
+        uint2 ov;
+        ov.x = *reinterpret_cast<uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<uint32_t*>(&o1);
+        exp_st_u2_evict_last(out0 + out_off, ov);
+    }
+    {
+        const half* sp = reinterpret_cast<const half*>(&sv1);
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = xf[j] * __half2float(sp[j]);
+        fwht128(v, lane);
+        half2 o0 = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
+        half2 o1 = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
+        uint2 ov;
+        ov.x = *reinterpret_cast<uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<uint32_t*>(&o1);
+        exp_st_u2_evict_last(out1 + out_off, ov);
+    }
 }
 
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }

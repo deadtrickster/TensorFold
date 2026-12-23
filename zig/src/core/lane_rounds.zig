@@ -33,7 +33,8 @@ pub const Rounds = struct {
     pub const Wait = @import("wait_reason.zig").Wait;
     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
+    /// `images` and `cache_key`: the request's (an image prompt's session identity, as its stream's target sees it).
+    pub const Ask = struct { key: usize, prompt: []const u32, images: []const api.Image = &.{}, cache_key: []const u32 = &.{}, max_tokens: u32, submitted_s: f64 };
 
     pub const VTable = struct {
         /// An admission pass starts (a lane is free and requests wait).
@@ -51,6 +52,9 @@ pub const Rounds = struct {
         left: *const fn (ctx: *anyopaque, key: usize) void,
         /// After the round: the pieces' seconds and the decode round's (finals included).
         after: *const fn (ctx: *anyopaque, piece_s: f64, decode_s: f64) void,
+        /// Wait for the backend's stream to finish the round's pieces when decoders are active (null: none),
+        /// so `piece_s` includes the GPU work that `step` would otherwise wait for.
+        sync: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     };
 };
 
@@ -58,6 +62,7 @@ pub const Rounds = struct {
 pub const Proposers = struct {
     ctx: *anyopaque,
     make: *const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer,
+    make_with_prediction: ?*const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer = null,
     free: *const fn (ctx: *anyopaque, p: lanes.proposer.Proposer) void,
 };
 
@@ -79,7 +84,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
             const job = h.queued.items[i];
             var why: []const u8 = "";
-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
+            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .images = job.request.images, .cache_key = job.request.cache_key, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
             switch (v) {
                 .admit => {
                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
@@ -175,6 +180,12 @@ fn round(h: *LaneHost, rd: Rounds) bool {
             dropPiece(h, job, h.words(e));
         };
     }
+    // A piece beside decoders: wait for its GPU work before t1, or the decode step would wait for it and the
+    // piece's time would count as decode_s: the fair-share debt would never build. A failure is only logged
+    // here: the decode step waits for the same stream next and fails the round.
+    if (h.pieces.items.len > 0 and h.core.activeCount() > 0) if (rd.vtable.sync) |wait| {
+        wait(rd.ctx) catch |e| std.log.warn("round sync failed: {t}", .{e});
+    };
     const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
     // Config.join_tail: a joined prompt's last token decodes in this round's window; else its own runs after
     const join = h.core.cfg.join_tail;
@@ -182,6 +193,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         did = true;
         runFinals(h);
     }
+    var stepped = false;
     if (h.core.activeCount() > 0) {
         did = true;
         const lt = @import("lane_trace.zig");
@@ -192,20 +204,30 @@ fn round(h: *LaneHost, rd: Rounds) bool {
             return true;
         };
         if (h.trace) |t| t.end(&traced);
+        stepped = true;
     }
     if (!join and h.finals.items.len > 0) {
         did = true;
+        // Flush already-decoding streams' newly sampled tokens before blocking on joiners'
+        // non-join final passes; skip keys still in `h.finals` so their jobs stay live.
+        if (stepped) deliverReady(h, h.finals.items);
         runFinals(h);
     }
     const t2 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+    deliverReady(h, &.{});
+    rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
+    return did;
+}
+
+/// Flushes newly emitted tokens (and finished streams) to their sinks; skips any job in `skip` so
+/// pointers held in `h.finals` stay live until `runFinals` consumes them.
+fn deliverReady(h: *LaneHost, skip: []const usize) void {
     var i: usize = 0;
     while (i < h.admitted.items.len) {
         const job = h.admitted.items[i];
-        if (job.started and h.deliver(job)) continue; // it left the list: the next job slid into slot i
+        if (job.started and std.mem.indexOfScalar(usize, skip, @intFromPtr(job)) == null and h.deliver(job)) continue; // it left the list: the next job slid into slot i
         i += 1;
     }
-    rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
-    return did;
 }
 
 /// A job whose piece failed: dropped and taken out of this round's finals (`drop` frees the job).

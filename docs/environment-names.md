@@ -527,6 +527,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_PREPARED_VERIFY` | tool, test | other |
 | `TF_DSV41_PREPARED_WRITE` | tool, test | writes |
 | `TF_DSV41_PROFILE` | tool, test | writes |
+| `TF_DSV41_PROGRAMS_MAX` | tool, test | other |
 | `TF_DSV41_PROMPT_PROF` | tool, test | logs |
 | `TF_DSV41_PROMPT_TAIL` | tool, test | other |
 | `TF_DSV41_PRUNE_KIT` | tool, test | other |
@@ -551,6 +552,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_SESSION_DISK` | tool, test | writes-content |
 | `TF_DSV41_SESSION_DISK_GIB` | tool, test | other |
 | `TF_DSV41_SESSION_DISK_MIN` | tool, test | other |
+| `TF_DSV41_SESSION_MARKS` | release, tool, test | other |
 | `TF_DSV41_SESSION_RAM_MIB` | tool, test | other |
 | `TF_DSV41_SESSION_RESIDENT` | tool, test | other |
 | `TF_DSV41_SESSION_RESIDENT_GIB` | tool, test | other |

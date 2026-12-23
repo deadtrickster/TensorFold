@@ -73,6 +73,10 @@ pub const Args = struct {
     thinking: bool = true,
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
+    /// --thinking-budget-low / --thinking-budget-medium: the reasoning budget a request without thinking_budget
+    /// gets when its effort (asked, or --reasoning-effort) is minimal/low or medium (0: the effort stays a template word)
+    thinking_budget_low: i64 = 0,
+    thinking_budget_medium: i64 = 0,
     thinking_reserve: i64 = 0,
     loop_guard: bool = false,
     loop_guard_stop: bool = false, // the reply ends where the loop guard fires (implies --loop-guard)

@@ -11,6 +11,8 @@ const TestText = @import("stream_preflight_test.zig").TestText;
 const Script = struct {
     unread: ?*const std.atomic.Value(u32) = null,
     watched: bool = false,
+    mode: enum { both, queued, finished, tools, other, live } = .both,
+    pending: ?struct { sink: api.Sink, id: api.Id } = null,
 
     fn engine(s: *Script) api.Engine {
         return .{ .ctx = s, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
@@ -24,7 +26,11 @@ const Script = struct {
         s.watched = req.unread != null;
         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
         sink.event(sink.ctx, id, &.{ .tokens = &.{ 'h', 'i' } });
-        sink.event(sink.ctx, id, &.{ .tokens = &.{ ' ', 'x' } });
+        if (s.mode == .both or s.mode == .queued) sink.event(sink.ctx, id, &.{ .tokens = &.{ ' ', 'x' } });
+        if (s.mode != .both and s.mode != .finished) {
+            s.pending = .{ .sink = sink, .id = id };
+            return;
+        }
         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .length } });
     }
     fn cancel(_: *anyopaque, _: api.Id) void {}
@@ -51,7 +57,14 @@ const Output = struct {
 };
 
 const Gone = struct {
-    pub fn check(_: @This()) bool {
+    script: ?*Script = null,
+
+    pub fn check(g: @This()) bool {
+        // Finish after the mailbox snapshot to exercise the live path without timers.
+        if (g.script) |s| if (s.pending) |p| {
+            s.pending = null;
+            p.sink.event(p.sink.ctx, p.id, &.{ .finished = .{ .reason = .length } });
+        };
         return false;
     }
 };
@@ -73,4 +86,39 @@ test "slow readers: a streamed reply's tokens count as unread until written, and
     try std.testing.expectEqualSlices(u32, &.{ 4, 2 }, out.counts[0..out.n]);
     _ = try chat.run(srv, &cx, .{ .id = "whole", .prompt = .{ .text = "prompt" }, .max_tokens = 4, .fields = .{ .object = try json.newObject(a) } }, null, Gone{});
     try std.testing.expect(!script.watched);
+}
+
+test "slow readers: only pace live native DeepSeek text, preserving tool and finished bursts" {
+    const gpa = std.testing.allocator;
+    var script: Script = .{};
+    var text: TestText = .{};
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cx: Cx = .{ .a = a };
+    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}]")).ok.array;
+    const setting = if (std.c.getenv("TF_SSE_PACE")) |val| std.mem.span(val) else "1";
+    const pace = std.mem.eql(u8, setting, "1");
+    for ([_]@TypeOf(script.mode){ .queued, .finished, .tools, .other, .live }) |mode| {
+        if (mode == .live and !pace and !std.mem.eql(u8, setting, "0")) continue;
+        script.mode = mode;
+        var tokenizer = text.text();
+        tokenizer.native_deepseek = mode != .other;
+        const srv = try server.Server.init(gpa, std.testing.io, script.engine(), tokenizer, .{ .served_name = "test", .model_ids = &.{"test"}, .enable_thinking = false }, null);
+        defer srv.deinit();
+        var out: Output = .{ .script = &script };
+        _ = try chat.run(srv, &cx, .{
+            .id = "streamed",
+            .prompt = .{ .text = "prompt" },
+            .max_tokens = 4,
+            .tools = if (mode == .tools) tools else &.{},
+            .fields = .{ .object = try json.newObject(a) },
+        }, .{ .ctx = &out, .call = Output.emit }, Gone{ .script = &script });
+        const expected: []const u32 = switch (mode) {
+            .both, .queued => &.{ 4, 2 },
+            .live => if (pace) &.{ 2, 2 } else &.{2},
+            .tools, .finished, .other => &.{2},
+        };
+        try std.testing.expectEqualSlices(u32, expected, out.counts[0..out.n]);
+    }
 }

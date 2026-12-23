@@ -144,7 +144,7 @@ pub fn layer(b: *Builder, index: u32) !plan.LayerPlan {
             },
         }
     }
-    const nspecs = try names.blockNatives(b.c, index);
+    const nspecs = try names.blockNativesWithBias(b.c, index, b.o.image_bias);
     const natives = try b.a.alloc(plan.NativePlan, nspecs.len);
     for (nspecs.items(), natives) |s, *v| {
         var nb: [128]u8 = undefined;

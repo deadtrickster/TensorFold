@@ -270,7 +270,7 @@ test "DeepSeek-V4.1's spaced DSML call is the reply's tool call, whole and strea
     };
 }
 
-test "a DSML call max_tokens cuts gives the same reply whole and streamed in either spelling" {
+test "a DSML call max_tokens cuts gives the stream's reply whole, less the cut call that does not parse, in either spelling" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -285,11 +285,336 @@ test "a DSML call max_tokens cuts gives the same reply whole and streamed in eit
             const whole = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":false}" }), .{});
             const streamed = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }), .{});
             try std.testing.expectEqual(@as(?u16, 200), whole.status);
-            try std.testing.expectEqual(whole.calls, streamed.calls);
-            try std.testing.expectEqualStrings(whole.arguments[0..whole.arguments_len], streamed.arguments[0..streamed.arguments_len]);
+            // the whole reply withholds the cut (last) call when its streamed arguments do not parse
+            const last = streamed.arguments[streamed.last_at..streamed.arguments_len];
+            const withheld = streamed.calls > 0 and !try std.json.validate(a, last);
+            try std.testing.expectEqual(whole.calls + @intFromBool(withheld), streamed.calls);
+            try std.testing.expectEqualStrings(whole.arguments[0..whole.arguments_len], streamed.arguments[0 .. streamed.arguments_len - if (withheld) last.len else 0]);
             try std.testing.expectEqualStrings(whole.content(), streamed.content());
             try std.testing.expectEqual(.length, whole.finish.?);
             try std.testing.expectEqual(.length, streamed.finish.?);
         }
     }
+}
+
+test "DSML opener alone at max_tokens stays out of the whole and streamed answer" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "<｜DSML｜ calls>\n", "<｜DSML｜ calls>\u{00a0}", "<｜DSML｜ calls>\u{3000}", "<｜DSML｜ calls>\x0b", "<｜DSML｜tool_calls>", " \n<｜DSML｜function_calls>\t" }) |opener| {
+        const thought = "Plan.</think>";
+        const emitted = try std.mem.concat(a, u8, &.{ thought, opener, "<｜DSML｜ invoke name=\"get_weather\">" });
+        for ([_]bool{ false, true }) |thinking| for ([_]bool{ false, true }) |single| {
+            const tokens = try TestText.encode(undefined, a, if (thinking) emitted else emitted[thought.len..], false);
+            const limit = opener.len + if (thinking) @as(usize, thought.len) else 0;
+            const body = try std.fmt.allocPrint(a, "{s},\"max_tokens\":{d},\"parallel_tool_calls\":{},\"chat_template_kwargs\":{{\"enable_thinking\":{}}}", .{ weather_body, limit, !single, thinking });
+            for ([_]bool{ false, true }) |batched| {
+                var backend: CallEngine = .{ .tokens = tokens, .batched = batched };
+                const whole = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":false}" }), .{});
+                const streamed = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }), .{});
+                try std.testing.expectEqual(@as(?u16, 200), whole.status);
+                try std.testing.expect(streamed.opened and streamed.status == null);
+                for ([_]*const @TypeOf(whole){ &whole, &streamed }) |result| {
+                    try std.testing.expectEqual(.length, result.finish.?);
+                    try std.testing.expectEqual(@as(usize, 0), result.calls);
+                    try std.testing.expectEqualStrings("", result.content());
+                }
+            }
+        };
+    }
+}
+
+test "DSML opener in prose or without a length-limited tool request is still text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const marker = "<｜DSML｜ calls>";
+    const plain = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]";
+    const Case = struct { text: []const u8, request: []const u8 = weather_body, cut: bool = true };
+    for ([_]Case{
+        .{ .text = marker, .request = plain },
+        .{ .text = marker, .request = weather_body ++ ",\"tool_choice\":\"none\"" },
+        .{ .text = marker, .cut = false },
+        .{ .text = "A literal token " ++ marker },
+        .{ .text = "`" ++ marker ++ "`" },
+        .{ .text = marker ++ " and its meaning" },
+    }) |item| {
+        const text = if (item.cut) try std.mem.concat(a, u8, &.{ item.text, "x" }) else item.text;
+        const tokens = try TestText.encode(undefined, a, text, false);
+        const body = try std.fmt.allocPrint(a, "{s},\"max_tokens\":{d}", .{ item.request, item.text.len + @as(usize, @intFromBool(!item.cut)) });
+        var backend: CallEngine = .{ .tokens = tokens, .batched = false };
+        const whole = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":false}" }), .{});
+        const streamed = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }), .{});
+        try std.testing.expectEqual(@as(?u16, 200), whole.status);
+        try std.testing.expect(streamed.opened and streamed.status == null);
+        try std.testing.expectEqualStrings(item.text, whole.content());
+        try std.testing.expectEqualStrings(whole.content(), streamed.content());
+        try std.testing.expectEqual(whole.finish, streamed.finish);
+        try std.testing.expectEqualStrings(if (item.cut) "length" else "stop", @tagName(whole.finish.?));
+        try std.testing.expectEqual(@as(usize, 0), whole.calls + streamed.calls);
+    }
+}
+
+test "tool_choice none keeps tools in rendered prompt for prefix cache while forbidding tool calls (#272)" {
+    const api = @import("engine_api");
+    const server_mod = @import("server.zig");
+    const model_text = @import("model_text.zig");
+    const errors = @import("errors.zig");
+    const openai = @import("openai.zig");
+    const anthropic_translate = @import("anthropic_translate.zig");
+    const responses_translate = @import("responses_translate.zig");
+    const tokens_mod = @import("tokens.zig");
+    const Conn = @import("http_conn.zig").Conn;
+
+    const ToolPromptText = struct {
+        fn text(t: *@This()) model_text.Text {
+            return .{ .ctx = t, .vtable = &.{
+                .encode = TestText.encode,
+                .decode = decode,
+                .token_id = tokenId,
+                .token_string = tokenString,
+                .vocab_size = vocabSize,
+                .eos_ids = eosIds,
+                .render = render,
+                .template_source = templateSource,
+            } };
+        }
+        fn decode(_: *anyopaque, a: std.mem.Allocator, ids: []const u32) std.mem.Allocator.Error![]u8 {
+            const out = try a.alloc(u8, ids.len);
+            for (ids, out) |id, *b| b.* = @intCast(id);
+            return out;
+        }
+        fn tokenId(_: *anyopaque, _: []const u8) ?u32 {
+            return null;
+        }
+        fn tokenString(_: *anyopaque, a: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
+            return std.fmt.allocPrint(a, "{d}", .{id});
+        }
+        fn vocabSize(_: *anyopaque) u32 {
+            return 256;
+        }
+        fn eosIds(_: *anyopaque) []const u32 {
+            return &.{};
+        }
+        fn templateSource(_: *anyopaque) []const u8 {
+            return "";
+        }
+        fn render(_: *anyopaque, a: std.mem.Allocator, _: json.Value, opts: model_text.RenderOptions, _: *[]const u8) model_text.Error!model_text.Rendered {
+            if (opts.tools) |tools| {
+                const tj = try json.stringify(a, tools, .{ .ascii = false });
+                return .{ .text = try std.mem.concat(a, u8, &.{ "TOOLS:", tj, "\nUSER:x" }) };
+            }
+            return .{ .text = try a.dupe(u8, "USER:x") };
+        }
+    };
+
+    const CaptureEngine = struct {
+        reply_tokens: []const u32,
+        last_prompt: []u32 = &.{},
+        last_tools_json: []u8 = &.{},
+        gpa: std.mem.Allocator,
+
+        fn engine(e: *@This()) api.Engine {
+            return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
+        }
+        fn info(_: *anyopaque) api.Info {
+            return .{ .context_window = 4096 };
+        }
+        fn cancel(_: *anyopaque, _: api.Id) void {}
+        fn status(_: *anyopaque, _: *api.Status, _: []u32) void {}
+        fn memory(_: *anyopaque, _: bool) ?api.Memory {
+            return null;
+        }
+        fn submit(ctx: *anyopaque, id: api.Id, req: *const api.Request, sink: api.Sink) api.SubmitError!void {
+            const e: *@This() = @ptrCast(@alignCast(ctx));
+            e.last_prompt = e.gpa.dupe(u32, req.prompt) catch unreachable;
+            e.last_tools_json = e.gpa.dupe(u8, req.tools_json) catch unreachable;
+            sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+            sink.event(sink.ctx, id, &.{ .tokens = e.reply_tokens });
+            sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
+        }
+    };
+
+    const NoHistory = struct {
+        pub fn conversation(_: @This(), _: *errors.Cx, _: json.Value) errors.Refused![]json.Value {
+            return &.{};
+        }
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dsml_call = spellings[1].prefix ++ "hello" ++ spellings[1].suffix;
+    const reply_tokens = try TestText.encode(undefined, a, dsml_call, false);
+
+    var text: ToolPromptText = .{};
+    var cap: CaptureEngine = .{ .reply_tokens = reply_tokens, .gpa = a };
+    var srv = try server_mod.Server.init(std.testing.allocator, std.testing.io, cap.engine(), text.text(), .{
+        .served_name = "test-model",
+        .model_ids = &.{"test-model"},
+        .enable_thinking = false,
+        .use_drafts = false,
+    }, null);
+    defer srv.deinit();
+
+    const CapOut = struct {
+        gpa: std.mem.Allocator,
+        status: ?u16 = null,
+        opened: bool = false,
+        calls: usize = 0,
+        finish: []const u8 = "",
+        content: std.ArrayList(u8) = .empty,
+
+        fn out(c: *@This()) openai.Out {
+            return .{ .ctx = c, .vt = &.{ .open = open, .event = event, .reply = reply } };
+        }
+        fn open(ctx: *anyopaque, _: usize) error{Closed}!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.opened = true;
+        }
+        fn event(ctx: *anyopaque, payload: ?json.Value) error{Closed}!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            const p = payload orelse return;
+            if (p.get("choices")) |ch| if (ch == .array and ch.array.len > 0) {
+                if (ch.array[0].strField("finish_reason")) |fr| c.finish = c.gpa.dupe(u8, fr) catch unreachable;
+                if (ch.array[0].get("delta")) |d| {
+                    if (d.strField("content")) |s| c.content.appendSlice(c.gpa, s) catch unreachable;
+                    if (d.get("tool_calls")) |tc| if (tc == .array) for (tc.array) |call| {
+                        if (call.get("id") != null) c.calls += 1;
+                    };
+                }
+            };
+        }
+        fn reply(ctx: *anyopaque, status: u16, payload: json.Value) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.status = status;
+            if (payload.get("choices")) |ch| if (ch == .array and ch.array.len > 0) {
+                if (ch.array[0].strField("finish_reason")) |fr| c.finish = c.gpa.dupe(u8, fr) catch unreachable;
+                if (ch.array[0].get("message")) |m| {
+                    if (m.strField("content")) |s| c.content.appendSlice(c.gpa, s) catch unreachable;
+                    if (m.get("tool_calls")) |tc| if (tc == .array) {
+                        c.calls += tc.array.len;
+                    };
+                }
+            };
+        }
+    };
+
+    // 1. OpenAI Chat Completions: auto vs none vs empty tools
+    const runChat = struct {
+        fn run(s: *server_mod.Server, alloc: std.mem.Allocator, raw_body: []const u8) !CapOut {
+            const raw = (try json.parse(alloc, raw_body)).ok;
+            var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = alloc };
+            var seen: CapOut = .{ .gpa = alloc };
+            openai.run(s, alloc, seen.out(), .{ .conn = &conn }, true, raw);
+            return seen;
+        }
+    }.run;
+
+    const auto_whole = try runChat(srv, a, dsml_body ++ ",\"tool_choice\":\"auto\",\"stream\":false}");
+    const auto_prompt = cap.last_prompt;
+    const auto_tools_json = cap.last_tools_json;
+    try std.testing.expectEqual(@as(?u16, 200), auto_whole.status);
+    try std.testing.expectEqual(@as(usize, 1), auto_whole.calls);
+    try std.testing.expectEqualStrings("tool_calls", auto_whole.finish);
+
+    const none_whole = try runChat(srv, a, dsml_body ++ ",\"tool_choice\":\"none\",\"stream\":false}");
+    const none_prompt = cap.last_prompt;
+    const none_tools_json = cap.last_tools_json;
+    try std.testing.expectEqual(@as(?u16, 200), none_whole.status);
+    try std.testing.expectEqual(@as(usize, 0), none_whole.calls);
+    try std.testing.expectEqualStrings("stop", none_whole.finish);
+    try std.testing.expectEqualStrings("", none_whole.content.items);
+    try std.testing.expectEqualSlices(u32, auto_prompt, none_prompt);
+    try std.testing.expectEqualStrings(auto_tools_json, none_tools_json);
+
+    const none_stream = try runChat(srv, a, dsml_body ++ ",\"tool_choice\":\"none\",\"stream\":true}");
+    try std.testing.expect(none_stream.opened and none_stream.status == null);
+    try std.testing.expectEqual(@as(usize, 0), none_stream.calls);
+    try std.testing.expectEqualStrings("stop", none_stream.finish);
+    try std.testing.expectEqualStrings("", none_stream.content.items);
+    try std.testing.expectEqualSlices(u32, auto_prompt, cap.last_prompt);
+
+    const empty_tools_body = "{\"model\":\"test-model\",\"max_tokens\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[],\"stream\":false}";
+    const empty_whole = try runChat(srv, a, empty_tools_body);
+    try std.testing.expectEqual(@as(?u16, 200), empty_whole.status);
+    try std.testing.expect(cap.last_prompt.len < none_prompt.len);
+
+    // 2. /tokenize (tokens.messageIds) matches rendered prompt for tool_choice none vs auto
+    var cx: errors.Cx = .{ .a = a };
+    const tok_auto = try tokens_mod.messageIds(srv, &cx, (try json.parse(a, dsml_body ++ ",\"tool_choice\":\"auto\"}")).ok);
+    const tok_none = try tokens_mod.messageIds(srv, &cx, (try json.parse(a, dsml_body ++ ",\"tool_choice\":\"none\"}")).ok);
+    try std.testing.expectEqualSlices(u32, tok_auto, tok_none);
+    try std.testing.expectEqualSlices(u32, auto_prompt, tok_none);
+
+    // 3. Anthropic Messages translation with tool_choice: {"type":"none"}
+    const anth_none_body =
+        "{\"model\":\"test-model\",\"max_tokens\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++
+        "\"tools\":[{\"name\":\"lookup\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"none\"},\"stream\":false}";
+    const anth_chat = try anthropic_translate.translate(&cx, (try json.parse(a, anth_none_body)).ok, false);
+    var anth_conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+    var anth_seen: CapOut = .{ .gpa = a };
+    openai.run(srv, a, anth_seen.out(), .{ .conn = &anth_conn }, true, anth_chat);
+    try std.testing.expectEqual(@as(?u16, 200), anth_seen.status);
+    try std.testing.expectEqual(@as(usize, 0), anth_seen.calls);
+    try std.testing.expectEqualStrings("stop", anth_seen.finish);
+    try std.testing.expect(cap.last_tools_json.len > 0);
+    try std.testing.expect(cap.last_prompt.len > 6);
+
+    // 4. Responses translation with tool_choice: "none"
+    const resp_none_body =
+        "{\"model\":\"test-model\",\"input\":\"x\",\"tools\":[{\"type\":\"function\",\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}],\"tool_choice\":\"none\"}";
+    const resp_chat = (try responses_translate.translate(&cx, (try json.parse(a, resp_none_body)).ok, NoHistory{})).chat;
+    var resp_conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+    var resp_seen: CapOut = .{ .gpa = a };
+    openai.run(srv, a, resp_seen.out(), .{ .conn = &resp_conn }, true, resp_chat);
+    try std.testing.expectEqual(@as(?u16, 200), resp_seen.status);
+    try std.testing.expectEqual(@as(usize, 0), resp_seen.calls);
+    try std.testing.expectEqualStrings("stop", resp_seen.finish);
+    try std.testing.expect(cap.last_tools_json.len > 0);
+    try std.testing.expect(cap.last_prompt.len > 6);
+}
+
+
+test "raw DSML is stripped under tool_choice none and on truncated unoffered invokes, preserving prose and code blocks (#296)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tool_parse = @import("tool_parse.zig");
+
+    // 1. tool_choice "none": prose + DSML envelope -> prose kept, DSML stripped on both whole & stream
+    const dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">Oslo</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+    const mixed = "Here is the answer.\n" ++ dsml;
+    const none_req = weather_body ++ ",\"tool_choice\":\"none\",\"max_tokens\":2000";
+    var backend1: CallEngine = .{ .tokens = try TestText.encode(undefined, a, mixed, false), .batched = false };
+    const w1 = try sendWith(backend1.engine(), .chat, none_req ++ ",\"stream\":false}", .{});
+    const s1 = try sendWith(backend1.engine(), .chat, none_req ++ ",\"stream\":true}", .{});
+    try std.testing.expectEqual(@as(?u16, 200), w1.status);
+    try std.testing.expectEqualStrings("Here is the answer.", w1.content());
+    try std.testing.expectEqualStrings("Here is the answer.", std.mem.trimEnd(u8, s1.content(), " \t\r\n"));
+    try std.testing.expectEqual(@as(usize, 0), w1.calls + s1.calls);
+    try std.testing.expectEqualStrings("stop", @tagName(w1.finish.?));
+    try std.testing.expectEqualStrings("stop", @tagName(s1.finish.?));
+    try std.testing.expect(std.mem.indexOf(u8, s1.content(), "DSML") == null);
+
+    // 2. DSML inside a markdown code fence is preserved verbatim under tool_choice "none"
+    const fenced = "Example:\n```\n" ++ dsml ++ "\n```";
+    const s_fenced = try tool_parse.stripSuppressed(a, fenced);
+    try std.testing.expectEqual(@as(usize, 0), s_fenced.suppressed);
+    try std.testing.expectEqual(@as(usize, 0), s_fenced.incomplete);
+    try std.testing.expectEqualStrings(fenced, s_fenced.content);
+
+    // 3. Truncated DSML invoke under tool_choice "none" at max_tokens: stripped from content, counted as incomplete
+    const truncated = "Checking... <｜DSML｜function_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">partial";
+    const trunc_req = try std.fmt.allocPrint(a, "{s},\"tool_choice\":\"none\",\"max_tokens\":{d}", .{ weather_body, truncated.len });
+    var backend3: CallEngine = .{ .tokens = try TestText.encode(undefined, a, truncated, false), .batched = false };
+    const w3 = try sendWith(backend3.engine(), .chat, try std.mem.concat(a, u8, &.{ trunc_req, ",\"stream\":false}" }), .{});
+    const s3 = try sendWith(backend3.engine(), .chat, try std.mem.concat(a, u8, &.{ trunc_req, ",\"stream\":true}" }), .{});
+    try std.testing.expectEqual(@as(?u16, 200), w3.status);
+    try std.testing.expectEqualStrings("Checking...", w3.content());
+    try std.testing.expectEqualStrings("Checking...", std.mem.trimEnd(u8, s3.content(), " \t\r\n"));
+    try std.testing.expectEqual(@as(usize, 0), w3.calls + s3.calls);
+    try std.testing.expectEqualStrings("length", @tagName(w3.finish.?));
+    try std.testing.expectEqualStrings("length", @tagName(s3.finish.?));
+    try std.testing.expect(std.mem.indexOf(u8, s3.content(), "DSML") == null);
 }

@@ -48,7 +48,16 @@ pub fn health(srv: *Server, conn: *Conn, a: Allocator) !void {
                     body = .{ .object = o };
                     bare = null;
                 }
-            } else if (keyed) bare = "{\"status\": \"ok\"}" else {
+            } else if (keyed) {
+                const info = if (srv.idle_manager) |m| m.readInfo(srv) else srv.info;
+                if (visionState(info)) |state| {
+                    const o = try json.newObject(a);
+                    try o.put(a, "status", .{ .string = "ok" });
+                    try o.put(a, "vision", .{ .string = state });
+                    body = .{ .object = o };
+                    bare = null;
+                } else bare = "{\"status\": \"ok\"}";
+            } else {
                 body = try openHealth(srv, a, false);
                 code = if (std.mem.eql(u8, body.?.strField("status") orelse "", "ok")) 200 else 503;
             }
@@ -70,6 +79,29 @@ fn switchHealth(a: Allocator, srv: *Server, sw: *@import("model_switch.zig").Swi
     try o.put(a, "live", .{ .object = live_body });
     try o.put(a, "switch", try model_switch.object(a, sw));
     return .{ .object = o };
+}
+
+fn visionState(info: api.Info) ?[]const u8 {
+    if (info.vision) |v| if (v.sidecar_ready) |ready| return if (ready()) "ok" else "down";
+    return if (std.mem.eql(u8, info.name, "dsv41-cuda")) "off" else null;
+}
+
+test "vision health reports off, down and recovery independently of text" {
+    const Fake = struct {
+        var up = false;
+        fn ready() bool {
+            return up;
+        }
+    };
+    try std.testing.expect(visionState(.{}) == null);
+    var info: api.Info = .{ .name = "dsv41-cuda" };
+    try std.testing.expectEqualStrings("off", visionState(info).?);
+    var v: api.Vision = undefined;
+    v.sidecar_ready = Fake.ready;
+    info.vision = v;
+    try std.testing.expectEqualStrings("down", visionState(info).?);
+    Fake.up = true;
+    try std.testing.expectEqualStrings("ok", visionState(info).?);
 }
 
 /// The open health body: model, lanes, memory and live counts, then whichever of release, backend and GPU it knows.
@@ -94,6 +126,7 @@ pub fn openHealth(srv: *Server, a: Allocator, reset_peak: bool) !Value {
         srv.engine.status(&status, &.{});
         device = srv.engine.memory(reset_peak);
     }
+    if (visionState(info_early)) |state| try o.put(a, "vision", .{ .string = state });
     if (!status.healthy) try o.put(a, "status", .{ .string = "unavailable" });
     if (status.failure) |why| try o.put(a, "error", .{ .string = why });
     try o.put(a, "warming", .{ .bool = status.warming }); // a parked stub reports unhealthy: warming false, honestly

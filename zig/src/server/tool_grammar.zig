@@ -9,6 +9,7 @@ const lfm2 = @import("tool_grammar_lfm2.zig");
 const deepseek = @import("tool_grammar_deepseek.zig");
 const inkling = @import("tool_grammar_inkling.zig");
 const max_text = @import("grammar.zig").max_text;
+const schema_normalize = @import("schema_normalize.zig");
 const Server = @import("server.zig").Server;
 const Value = json.Value;
 const Cx = errors.Cx;
@@ -87,7 +88,7 @@ pub fn optionalStructure(srv: *Server, cx: *Cx, tools: []const Value, all: bool,
 
 /// The template's rendering of an assistant turn that calls `probe`; empty when it renders no such turn.
 fn probed(srv: *Server, cx: *Cx) errors.Refused![]const u8 {
-    const probe_turn = (try json.parse(cx.a, "[{\"role\": \"user\", \"content\": \"x\"}, {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"call_0\", \"type\": \"function\", \"function\": {\"name\": \"" ++ probe ++ "\", \"arguments\": {\"" ++ key ++ "\": \"v\"}}}]}]")).ok;
+    const probe_turn = (try json.parse(cx.a, "[{\"role\": \"user\", \"content\": \"x\"}, {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"call_0\", \"type\": \"function\", \"function\": {\"name\": \"" ++ probe ++ "\", \"arguments\": \"{\\\"" ++ key ++ "\\\":\\\"v\\\"}\"}}]}]")).ok;
     var scratch: Cx = .{ .a = cx.a };
     return if (prompt.renderIds(srv, &scratch, probe_turn, &.{}, false, null, false)) |ids| try srv.text.decode(cx.a, ids) else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -237,6 +238,10 @@ fn call(a: Allocator, s: Style, name: []const u8, schema: Value, constrained: bo
             try whole.put(a, "type", .{ .string = "object" });
             try whole.put(a, "properties", .{ .object = props });
             try whole.put(a, "required", try list(a, &.{ .{ .string = "name" }, .{ .string = "arguments" } }));
+            if (schema == .object) {
+                if (schema.get("$defs")) |defs| try whole.put(a, "$defs", defs);
+                if (schema.get("definitions")) |defs| try whole.put(a, "definitions", defs);
+            }
             break :blk try list(a, &.{ try constant(a, "<tool_call>"), ws, try arguments(a, .{ .object = whole }, "json"), ws, try constant(a, "</tool_call>") });
         },
         .minimax => try list(a, &.{
@@ -269,7 +274,11 @@ fn anyObject(a: Allocator) Allocator.Error!Value {
 }
 
 pub fn arguments(a: Allocator, schema: Value, style_name: []const u8) Allocator.Error!Value {
-    return node(a, "json_schema", &.{ .{ "json_schema", schema }, .{ "style", .{ .string = style_name } }, .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) } });
+    const normalized = if (std.mem.eql(u8, style_name, "json"))
+        try schema_normalize.normalizeSchema(a, schema)
+    else
+        try schema_normalize.normalizeXmlToolSchema(a, schema);
+    return node(a, "json_schema", &.{ .{ "json_schema", normalized }, .{ "style", .{ .string = style_name } }, .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) } });
 }
 
 pub fn constant(a: Allocator, text: []const u8) Allocator.Error!Value {

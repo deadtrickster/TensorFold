@@ -70,8 +70,10 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "attn.compressor.wgate.weight", Rule{ .name = "attn.comp_wgate.plain", .out = .f32_via_bf16 } },
     .{ "attn.indexer.wk.weight", Rule{ .name = "attn.ix_wk.plain", .out = .f32_via_bf16 } },
     .{ "attn.indexer.wq_b.weight", Rule{ .name = "attn.ix_wq_b.plain", .out = .f32_via_bf16 } },
+    .{ "engram.wkv.weight", Rule{ .name = "engram.wkv.plain", .out = .f32_via_bf16 } },
     .{ "ffn.gate.weight", Rule{ .name = "moe.gate", .out = .bf16 } },
     .{ "ffn.gate.bias", Rule{ .name = "moe.bias", .out = .f32 } },
+    .{ "ffn.gate.bias_vl", Rule{ .name = "moe.bias_vl", .out = .f32 } },
     .{ "engram.q_weight", Rule{ .name = "engram.qk", .out = .qk } },
     .{ "engram.k_weight", Rule{ .name = "engram.qk", .out = .qk } },
 });

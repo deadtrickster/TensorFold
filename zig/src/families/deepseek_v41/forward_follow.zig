@@ -34,7 +34,7 @@ pub const op_tree_drop: i64 = 20;
 /// 44: [op, end] the CED decoder replay (finishPrompt); 45: a prompt snapshot (ops 44-47: CED replay)
 pub const op_ced_finish: i64 = 44;
 pub const op_sess_prompt: i64 = 45;
-/// 48: [op, need, n, spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
+/// 48: [op, need, n, key_len, key..., spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
 pub const op_sess_admit: i64 = 48;
 
 /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
@@ -176,12 +176,13 @@ pub fn sendSess(f: *Forward, op: enum { save, prompt }, id: u32) !void {
     }, id });
 }
 
-/// Rank 0: a request's admission to the followers (before running it): its pages and the entries to evict first.
-pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32) !void {
+/// Rank 0: a request's admission to the followers (before running it): its key words, its pages and the entries to evict first.
+pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32, key: []const u32) !void {
     if (!f.leads()) return;
     var msg: std.ArrayList(i64) = .empty;
     defer msg.deinit(f.gpa);
-    try msg.appendSlice(f.gpa, &.{ op_sess_admit, need, @intCast(spills.len) });
+    try msg.appendSlice(f.gpa, &.{ op_sess_admit, need, @intCast(spills.len), @intCast(key.len) });
+    for (key) |k| try msg.append(f.gpa, k);
     for (spills) |id| try msg.append(f.gpa, id);
     try f.link.?.send(msg.items);
 }

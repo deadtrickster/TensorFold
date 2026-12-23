@@ -170,7 +170,8 @@ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u3
     var ra = std.heap.ArenaAllocator.init(f.gpa);
     defer ra.deinit();
     const replay = state(f).mode == .replay;
-    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, image_opts.planOptions(f), if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
+    // A split image segment runs alone. Passing its image_rows = -1 here would skip the text runs' buffers.
+    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, f.opts, if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
     for (runs.items) |cs| try p.add(cs);
     try @import("index_scratch.zig").plan(p, rows, image_opts.planOptions(f), f.cfg, "");
 }
@@ -347,6 +348,8 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
     // under TF_DSV41_PF_4K a micro-batch past the forward's rows is a 4K one (both in the workspace: wsPair)
     const big = st.k4 and @max(na, nb) > f.opts.prefill_rows;
     const o0 = image_opts.segmentOptions(f, ia.ptr[0 .. na + nb]);
+    // a pair runs on the base options' programs: an image keep or split would not reach stream B (one segment at a time)
+    if (!image_opts.textOnly(o0)) return false;
     const o = if (big) k4Options(o0) else o0;
     const plain = block_prefill.emitTbo(a, f.cfg, f.widths, o, layers, na, nb, @intCast(start)) catch |e| switch (e) {
         error.Unsupported => return false,

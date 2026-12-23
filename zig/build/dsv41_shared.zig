@@ -11,9 +11,13 @@ pub fn moduleAt(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     const canon = b.createModule(.{ .root_source_file = b.path("zig/src/cluster/canon.zig"), .target = target, .optimize = optimize });
     return b.createModule(.{ .root_source_file = b.path(b.fmt("zig/src/families/deepseek_v41/{s}", .{file})), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "canon", .module = canon }, .{ .name = "mesh", .module = @import("mesh.zig").module(b, target, optimize, canon) } } });
 }
-pub fn steps(b: *std.Build) void {
+pub fn steps(b: *std.Build, prepared_optimize: std.builtin.OptimizeMode) void {
     const env_tests = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "env_validate.zig") }));
     b.step("test-dsv41-env-host", "Named DeepSeek environment refusals and unchanged valid forms").dependOn(&env_tests.step);
+    const prepared_tests = b.addRunArtifact(b.addTest(.{ .root_module = moduleAt(b, b.graph.host, prepared_optimize, "prepared_only_test.zig") }));
+    prepared_tests.setCwd(b.path("."));
+    prepared_tests.setEnvironmentVariable("TF_DSV41_PREPARED_ONLY", "0");
+    b.step("test-dsv41-prepared-host", "Prepared-only selection, integrity and checkpoint-free identity").dependOn(&prepared_tests.step);
     const reads = b.addTest(.{ .root_module = module(b, b.graph.host, "pack.zig"), .filters = &.{"DeepSeek pack reads:"} });
     const read_step = b.step("test-dsv41-direct-host", "Pack direct and buffered bytes against mappings without devices");
     inline for (.{ "0", "1" }) |mode| {
@@ -24,7 +28,8 @@ pub fn steps(b: *std.Build) void {
     }
     const host = b.addTest(.{ .root_module = module(b, b.graph.host, "shared_test.zig") });
     b.step("test-dsv41-engram-alloc", "Actual Engram startup failure sweeps with varying remap behavior").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.root_module, .filters = &.{ "production batch", "engram alloc:" } })).step);
-    const arm = b.addTest(.{ .root_module = module(b, b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu }), "shared_test.zig"), .filters = &.{ "production batch", "engram alloc:" } });
+    const arm_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    const arm = b.addTest(.{ .root_module = module(b, arm_target, "shared_test.zig"), .filters = &.{ "production batch", "engram alloc:", "engram in place:" } });
     _ = arm.getEmittedBin();
     b.step("compile-dsv41-engram-alloc-aarch64", "Emit Linux ARM64 Engram failure controls; never execute").dependOn(&arm.step);
     const run = b.addRunArtifact(host);
@@ -45,14 +50,25 @@ pub fn steps(b: *std.Build) void {
     b.step("test-dsv41-token-map", "PCG64 and Unicode normalization without Metal").dependOn(&token_tests.step);
     const tool = b.addExecutable(.{ .name = "tf-dsv41-token-map", .root_module = builder });
     b.step("compile-dsv41-token-map", "Compile actual token-map CLI without running or Metal").dependOn(&tool.step);
-    const pack_host = moduleAt(b, b.graph.host, .ReleaseSafe, "neutral.zig");
-    @import("dsv41_draft.zig").addImportsAt(b, pack_host, b.graph.host, .ReleaseSafe);
-    const pack_tool = b.addExecutable(.{ .name = "tf-dsv41-engram-pack", .root_module = b.createModule(.{
+    b.step("dsv41-engram-pack", "Build and install tf-dsv41-engram-pack (release Engram tables to packed row shards)").dependOn(&b.addInstallArtifact(packTool(b, b.graph.host), .{}).step);
+    const inplace_arm = b.step("compile-dsv41-engram-inplace-aarch64", "Compile Linux ARM64 in-place tests, forward and pack tool; never execute");
+    inplace_arm.dependOn(&arm.step);
+    const arm_pack = packTool(b, arm_target);
+    _ = arm_pack.getEmittedBin();
+    inplace_arm.dependOn(&arm_pack.step);
+    const arm_forward = b.addTest(.{ .root_module = @import("dsv41_cuda.zig").module(b, arm_target, "state_test.zig", true) });
+    _ = arm_forward.getEmittedBin();
+    inplace_arm.dependOn(&arm_forward.step);
+}
+
+fn packTool(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const pack_host = moduleAt(b, target, .ReleaseSafe, "neutral.zig");
+    @import("dsv41_draft.zig").addImportsAt(b, pack_host, target, .ReleaseSafe);
+    return b.addExecutable(.{ .name = "tf-dsv41-engram-pack", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tools/dsv41_engram_pack.zig"),
-        .target = b.graph.host,
+        .target = target,
         .optimize = .ReleaseSafe,
         .link_libc = true,
         .imports = &.{.{ .name = "dsv41", .module = pack_host }},
     }) });
-    b.step("dsv41-engram-pack", "Build and install tf-dsv41-engram-pack (release Engram tables to packed row shards)").dependOn(&b.addInstallArtifact(pack_tool, .{}).step);
 }

@@ -96,6 +96,11 @@ pub fn gmV3() !bool {
     return @import("sys").environment.read(bool, "TF_DSV41_GM_V3", false);
 }
 
+/// TF_DSV41_PF_MOE_FP8=1: opt-in native sm_89+/sm_121 FP8 QMMA.16832 routed MoE prefill; unset or 0: FP16 x3gm.
+pub fn gmFp8() !bool {
+    return @import("sys").environment.read(bool, "TF_DSV41_PF_MOE_FP8", false);
+}
+
 /// v3's default variant of a projection (from per-shape timing).
 pub const v3_default: struct { gu: [2]usize, dn: usize } = .{ .gu = .{ 4, 1 }, .dn = 9 };
 
@@ -350,4 +355,151 @@ pub fn gmDequant(o: Ops, t: u64, out: u64, K: usize, N: usize, k2: u32) !void {
     a.add(out);
     a.add(int(N));
     try go(o.f.gm_dequant[ki], o.s, .{ K / 16, N / 16, 1 }, 32, 0, false, &a);
+}
+
+/// x3gm_fp8.cuh CfgFp8 / Smem2Fp8: threads and dynamic shared memory of one FP8 multi-width kernel.
+pub fn gmFp8Shape(mats: u32, xm: u32, t: [5]u32) GmShape {
+    const mtl, const ng, const ks, const nsa, const ngr = t;
+    const bm: usize = @as(usize, ng) * 8;
+    const w: usize = @as(usize, mats) * (8 / @as(usize, mtl));
+    const threads: u32 = @intCast(w * 32);
+    const epi: usize = @as(usize, mats) * (@as(usize, ngr) * 8) * 132 * 4;
+    const stage4: usize = @as(usize, xm) * bm * (@as(usize, ks) * 16) + @as(usize, mats) * @as(usize, ks) * 8 * (4 * 4) * 4;
+    const four_smem: usize = @max(@as(usize, nsa) * stage4, epi);
+    const two_ctas = 2 * (four_smem + 1536) <= 102400 and threads <= 256 and mtl * ng <= 16;
+    var smem: usize = 0;
+    for (gm_k2s) |k2| {
+        const stage: usize = @as(usize, xm) * bm * (@as(usize, ks) * 16) + @as(usize, mats) * @as(usize, ks) * 8 * (4 * @as(usize, k2)) * 4;
+        var ring: u32 = nsa;
+        if (two_ctas) {
+            while (ring > 2 and 2 * (stage * ring + 1536) > 102400) ring -= 1;
+        }
+        smem = @max(smem, @max(@as(usize, ring) * stage, epi));
+    }
+    return .{ .threads = threads, .smem = @intCast(smem) };
+}
+
+pub const GmFp8 = struct {
+    rot_bf16: cuda.Function,
+    rot_f16: cuda.Function,
+    quant: cuda.Function,
+    gu64_xm2: exl3.Gm,
+    gu64_xm1: exl3.Gm,
+    gu128_xm2: exl3.Gm,
+    dn64: exl3.Gm,
+    dn64_bf16: exl3.Gm,
+    combine_add_bf16: cuda.Function,
+
+    pub fn resolve(m: cuda.Module, optin: u32) !?GmFp8 {
+        const rot_bf16 = try m.function("tf_x3gm_rot_quant_e4m3_bf16");
+        const rot_f16 = try m.function("tf_x3gm_rot_quant_e4m3_f16");
+        const quant = try m.function("tf_x3gm_quant_e4m3");
+        const gu64_xm2 = try exl3.gmResolvePub(m, "tf_x3gm_fp8_gu64_xm2", gmFp8Shape(2, 2, .{ 1, 8, 4, 3, 4 }), optin);
+        const gu64_xm1 = try exl3.gmResolvePub(m, "tf_x3gm_fp8_gu64_xm1", gmFp8Shape(2, 1, .{ 1, 8, 4, 3, 4 }), optin);
+        const gu128_xm2 = try exl3.gmResolvePub(m, "tf_x3gm_fp8_gu128_xm2", gmFp8Shape(2, 2, .{ 1, 16, 4, 3, 4 }), optin);
+        const dn64 = try exl3.gmResolvePub(m, "tf_x3gm_fp8_dn64", gmFp8Shape(1, 1, .{ 1, 8, 4, 4, 8 }), optin);
+        const dn64_bf16 = try exl3.gmResolvePub(m, "tf_x3gm_fp8_dn64_bf16", gmFp8Shape(1, 1, .{ 1, 8, 4, 4, 8 }), optin);
+        const combine_add_bf16 = try m.function("tf_x3gm_combine_add_bf16");
+        if (gu64_xm2.per_sm == 0 or gu64_xm1.per_sm == 0 or gu128_xm2.per_sm == 0 or dn64.per_sm == 0 or dn64_bf16.per_sm == 0) return null;
+        return .{
+            .rot_bf16 = rot_bf16,
+            .rot_f16 = rot_f16,
+            .quant = quant,
+            .gu64_xm2 = gu64_xm2,
+            .gu64_xm1 = gu64_xm1,
+            .gu128_xm2 = gu128_xm2,
+            .dn64 = dn64,
+            .dn64_bf16 = dn64_bf16,
+            .combine_add_bf16 = combine_add_bf16,
+        };
+    }
+};
+
+/// Fused routed rot_kernel + k16-permuted E4M3 quantization into out0/sc0 (and out1/sc1 when mats == 2).
+pub fn gmRotFp8(o: Ops, input: Input, x: u64, x_stride: usize, pick: u64, suh0: u64, suh1: u64, out0: u64, sc0: u64, out1: u64, sc1: u64, K: usize, slots: usize, pairs: usize, mats: usize) !void {
+    const fp8 = o.f.gm_fp8 orelse return error.Unsupported;
+    if ((mats != 1 and mats != 2) or (K & 127) != 0 or K > 16384) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(int(x_stride));
+    for ([_]u64{ pick, suh0, suh1, out0, sc0, out1, sc1 }) |v| a.add(v);
+    for ([_]usize{ K, slots, pairs, mats }) |v| a.add(int(v));
+    const fun = if (input == .bf16) fp8.rot_bf16 else fp8.rot_f16;
+    try go(fun, o.s, .{ pairs, 1, 1 }, 256, K * 2, false, &a);
+}
+
+/// Quantize FP16 [M, K] -> k16-permuted E4M3 x8 [M, K] + per-row FP32 scale xsc [M].
+pub fn gmQuantE4m3(o: Ops, xh: u64, x8: u64, xsc: u64, M: usize, K: usize) !void {
+    const fp8 = o.f.gm_fp8 orelse return error.Unsupported;
+    if ((K & 15) != 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(xh);
+    a.add(x8);
+    a.add(xsc);
+    a.add(int(M));
+    a.add(int(K));
+    try go(fp8.quant, o.s, .{ M, 1, 1 }, 256, 0, false, &a);
+}
+
+/// Native sm_89+ / sm_121 FP8 QMMA.16832 routed gate/up pass (64- or 128-member tiles, all K2 widths).
+pub fn gmFp8Gateup(o: Ops, xg: u64, sg: u64, xu: u64, su: u64, tg: u64, tu: u64, k2e: u64, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64, ticket: u64, svh_g: u64, svh_u: u64, suh_d: u64, xd: u64, K: usize, N: usize, shx: bool, gu128: bool, use_ticket: bool, limit: f32, tables: bool) !void {
+    const fp8 = o.f.gm_fp8 orelse return error.Unsupported;
+    if ((K & 63) != 0 or (N & 127) != 0) return error.Shape;
+    var a: GmArgs = .{ .x0 = xg, .x1 = xu, .k2e = k2e, .order = order, .pe = pe, .poff = poff, .pcnt = pcnt, .npass = npass, .ticket = ticket, .sv0 = svh_g, .sv1 = svh_u, .sd = suh_d, .xd = xd, .K = int(K), .N = int(N), .limit = limit };
+    if (tables) {
+        a.tp0 = tg;
+        a.tp1 = tu;
+    } else {
+        a.t0 = tg;
+        a.t1 = tu;
+    }
+    const g = if (shx) fp8.gu64_xm1 else if (gu128) fp8.gu128_xm2 else fp8.gu64_xm2;
+    try o.gmFp8Launch(g, a, sg, if (shx) sg else su, use_ticket);
+}
+
+/// Native sm_89+ / sm_121 FP8 QMMA.16832 routed down pass (64-member tiles, all K2 widths).
+pub fn gmFp8Down(o: Ops, xd8: u64, sd: u64, td: u64, k2e: u64, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64, ticket: u64, svh_d: u64, y: u64, K: usize, N: usize, use_ticket: bool, tables: bool) !void {
+    const fp8 = o.f.gm_fp8 orelse return error.Unsupported;
+    if ((K & 63) != 0 or (N & 127) != 0) return error.Shape;
+    var a: GmArgs = .{ .x0 = xd8, .x1 = xd8, .k2e = k2e, .order = order, .pe = pe, .poff = poff, .pcnt = pcnt, .npass = npass, .ticket = ticket, .sv0 = svh_d, .y = y, .K = int(K), .N = int(N) };
+    if (tables) {
+        a.tp0 = td;
+        a.tp1 = td;
+    } else {
+        a.t0 = td;
+        a.t1 = td;
+    }
+    try o.gmFp8Launch(fp8.dn64, a, sd, sd, use_ticket);
+}
+
+/// Native sm_89+ / sm_121 FP8 QMMA.16832 routed down pass writing BF16 y [P, N] (TF_DSV41_PF_MOE_BF16_Y).
+pub fn gmFp8DownBf16(o: Ops, xd8: u64, sd: u64, td: u64, k2e: u64, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64, ticket: u64, svh_d: u64, y: u64, K: usize, N: usize, use_ticket: bool, tables: bool) !void {
+    const fp8 = o.f.gm_fp8 orelse return error.Unsupported;
+    if ((K & 63) != 0 or (N & 127) != 0) return error.Shape;
+    var a: GmArgs = .{ .x0 = xd8, .x1 = xd8, .k2e = k2e, .order = order, .pe = pe, .poff = poff, .pcnt = pcnt, .npass = npass, .ticket = ticket, .sv0 = svh_d, .y = y, .K = int(K), .N = int(N) };
+    if (tables) {
+        a.tp0 = td;
+        a.tp1 = td;
+    } else {
+        a.t0 = td;
+        a.t1 = td;
+    }
+    try o.gmFp8Launch(fp8.dn64_bf16, a, sd, sd, use_ticket);
+}
+
+/// combine_add reading BF16 y [rows * slots, D] (FP32 accumulation, BF16 RNE out).
+pub fn gmCombineAddBf16(o: Ops, y: u64, wts: u64, sy: u64, out: u64, rows: usize, D: usize, slots: usize) !void {
+    const fp8 = o.f.gm_fp8 orelse return error.Unsupported;
+    if (D % 4 != 0) return error.Shape;
+    var a: cuda.Args = .{};
+    for ([_]u64{ y, wts, sy, out }) |v| a.add(v);
+    for ([_]usize{ D, slots }) |v| a.add(int(v));
+    try go(fp8.combine_add_bf16, o.s, .{ rows, (D / 4 + 255) / 256, 1 }, 256, 0, false, &a);
+}
+
+test "gmFp8Shape matches Smem2Fp8 device shared memory" {
+    try std.testing.expectEqual(GmShape{ .threads = 512, .smem = 55296 }, gmFp8Shape(2, 2, .{ 1, 8, 4, 3, 4 }));
+    try std.testing.expectEqual(GmShape{ .threads = 512, .smem = 43008 }, gmFp8Shape(2, 1, .{ 1, 8, 4, 3, 4 }));
+    try std.testing.expectEqual(GmShape{ .threads = 512, .smem = 79872 }, gmFp8Shape(2, 2, .{ 1, 16, 4, 3, 4 }));
+    try std.testing.expectEqual(GmShape{ .threads = 256, .smem = 36864 }, gmFp8Shape(1, 1, .{ 1, 8, 4, 4, 8 }));
 }

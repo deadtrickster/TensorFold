@@ -182,6 +182,8 @@ pub const Options = struct {
     dspark: bool = false,
     /// TF_DSV41_FLOAT_LINEAR: a backbone projection the pack keeps as a float matrix alone is a native, not a group
     float_linear: bool = false,
+    /// Native image prefill routes backbone rows with a separate, replicated router bias.
+    image_bias: bool = false,
 };
 
 pub const Builder = struct {
@@ -282,7 +284,7 @@ pub const Builder = struct {
         const block = try b.dupe(try names.blockPrefix(b.c, index, &pb));
         const has_shared = b.pack.has(try std.fmt.bufPrint(&b.buf, "{s}.ffn.shared_experts.w1.trellis", .{block}));
         const specs = try names.blockGroups(b.c, index, b.o.rank, b.o.world, has_shared);
-        var nspecs = try names.blockNatives(b.c, index);
+        var nspecs = try names.blockNativesWithBias(b.c, index, b.o.image_bias);
         var kept: std.ArrayList(GroupPlan) = try .initCapacity(b.a, specs.len);
         for (specs.items()) |s| {
             var nb: [128]u8 = undefined;
@@ -338,7 +340,15 @@ pub const Builder = struct {
         const natives = try b.a.alloc(NativePlan, specs.len);
         for (specs.items(), natives) |s, *v| {
             const stem = s.suffix[0 .. s.suffix.len - ".weight".len];
-            const base = (try b.findDspark(stem, &fb)) orelse return error.MissingTensor;
+            const alt: ?[]const u8 = if (std.mem.eql(u8, stem, "markov_head.embed"))
+                "markov_head.markov_w1"
+            else if (std.mem.eql(u8, stem, "markov_head.head"))
+                "markov_head.markov_w2"
+            else
+                null;
+            const base = (try b.findDspark(stem, &fb)) orelse
+                (if (alt) |a| try b.findDspark(a, &fb) else null) orelse
+                return error.MissingTensor;
             var nb: [160]u8 = undefined;
             v.* = try b.native(try std.fmt.bufPrint(&nb, "{s}.weight", .{base}), s);
         }

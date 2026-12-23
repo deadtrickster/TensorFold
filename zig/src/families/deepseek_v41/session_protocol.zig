@@ -2,7 +2,14 @@
 const std = @import("std");
 const tp = @import("tp");
 
-pub const identity = [2]i64{ 0x4453563431534553, 3 };
+/// Reject older peers before either rank waits for the new image settings frame or v6 op_sess_admit key payload.
+pub const identity = [2]i64{ 0x4453563431534553, 6 };
+
+/// TF_DSV41_IMAGES / TF_DSV41_BIAS_VL as one boot frame ("DSV41IMG", bit 0 images, bit 1 the image bias): both decide
+/// the bias tensors a rank loads and the prefill programs both ranks enter, so a rank set otherwise must refuse to boot.
+pub fn imageWire(images: bool, bias: bool) [2]i64 {
+    return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+}
 const timeout_ns = 5 * std.time.ns_per_s;
 
 pub fn preflight(plan: *tp.planlink.PlanLink) !void {
@@ -17,7 +24,7 @@ fn recv(plan: *tp.planlink.PlanLink, peer: usize, words: []i64, deadline: u64) !
     try tp.sock.recvExact(plan.fds[peer], std.mem.sliceAsBytes(words), deadline);
 }
 
-fn agree(plan: *tp.planlink.PlanLink, mine: [2]i64) !void {
+pub fn agree(plan: *tp.planlink.PlanLink, mine: [2]i64) !void {
     if (plan.world == 0 or plan.rank >= plan.world or plan.world > tp.planlink.max_ranks)
         return error.BadSessionProtocolRank;
     if (plan.world == 1) return;
@@ -90,4 +97,31 @@ test "session protocol: solo uses no sockets and invalid ranks fail before contr
     plan.world = 2;
     plan.rank = 2;
     try std.testing.expectError(error.BadSessionProtocolRank, preflight(&plan));
+}
+
+test "session protocol: ranks with different image settings both refuse; the same settings agree" {
+    const t = std.testing;
+    try t.expect(!std.mem.eql(i64, &imageWire(true, true), &imageWire(true, false)));
+    try t.expect(!std.mem.eql(i64, &imageWire(true, false), &imageWire(false, false)));
+    for ([_][2]bool{ .{ true, true }, .{ true, false }, .{ false, false } }) |other| {
+        const listener = try tp.bootstrap.testListener();
+        defer tp.sock.close(listener.fd);
+        const deadline = tp.sock.nowNs() + timeout_ns;
+        const follower_fd = try tp.sock.connect("localhost", listener.port, deadline);
+        const root_fd = try tp.sock.accept(listener.fd, deadline);
+        var root_fds: [tp.planlink.max_ranks]tp.sock.Fd = @splat(-1);
+        var follower_fds = root_fds;
+        root_fds[1] = root_fd;
+        follower_fds[0] = follower_fd;
+        var root = tp.planlink.PlanLink.init(0, 2, root_fds);
+        defer root.close();
+        var follower = tp.planlink.PlanLink.init(1, 2, follower_fds);
+        defer follower.close();
+        var result: [2]?anyerror = .{ null, null };
+        const thread = try std.Thread.spawn(.{}, run, .{ &follower, imageWire(other[0], other[1]), &result[1] });
+        run(&root, imageWire(true, true), &result[0]);
+        thread.join();
+        const expected: ?anyerror = if (other[0] and other[1]) null else error.SessionProtocolMismatch;
+        for (result) |err| try t.expectEqual(expected, err);
+    }
 }

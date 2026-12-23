@@ -4,6 +4,18 @@ const lanes = @import("lanes");
 const dspark = @import("dspark.zig");
 const sessions = @import("sessions");
 
+/// Sparse proposal distribution emitted by DSpark for 100% unbiased Exact Maximal Coupling (ABI matches sampling.cu).
+pub const EmcProposal = extern struct {
+    draft_tok: i32 = -1,
+    keep: i32 = 0,
+    q_chosen: f64 = 0.0,
+    ids: [128]i32 = @splat(0),
+    probs: [128]f64 = @splat(0.0),
+};
+comptime {
+    std.debug.assert(@sizeOf(EmcProposal) == 1552);
+}
+
 /// One slot's verify rows: row 0 the pending token at `start`; row r attends cache + `parents`, keyed at `draws[r]`.
 pub const Segment = struct {
     slot: u32,
@@ -15,10 +27,18 @@ pub const Segment = struct {
     masks: []const u32 = &.{}, // structured output: each row's allowed bits (rows x words, lanes/grammar.zig); empty: none
     logprobs: ?u8 = null,
     logrows: []lanes.logprob.Row = &.{},
+    emc: ?[]const EmcProposal = null,
 };
 
 /// A slot's last rows' taps (bf16 [rows, 3 x hidden] at `address`); `map`: tree window row -> taps row (branches.zig).
 pub const Taps = struct { address: u64, rows: u32, stride: u32, map: ?[]const u32 = null };
+
+/// Per-request prompt boundaries and the host's cancellation check, borrowed for this pass only.
+pub const Marks = struct {
+    starts: []const u32 = &.{},
+    shared: []const u32 = &.{},
+    cancel: ?lanes.stream.CancelCheck = null,
+};
 
 pub const Target = struct {
     ptr: *anyopaque,
@@ -54,6 +74,11 @@ pub const Target = struct {
         warm: ?*const fn (ptr: *anyopaque, asks: []const Warm) void = null,
         /// Before `prefill`: the slot's prompt images (their rows replace placeholder ids); borrowed until it returns.
         images: ?*const fn (ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void = null,
+        /// Before `prefill`: the request's prompt cache key (one word per prompt row; an image's rows keyed by content).
+        key: ?*const fn (ptr: *anyopaque, slot: u32, key: []const u32) anyerror!void = null,
+        /// Before `prefill`: the request's message starts and shared prefixes, where a target may keep more snapshots
+        /// (TF_DSV41_SESSION_MARKS); borrowed until `prefill` returns. null: the target takes none.
+        marks: ?*const fn (ptr: *anyopaque, slot: u32, marks: Marks) anyerror!void = null,
         /// Before prompt completion: the first token's allowed bits; empty means no grammar.
         first_mask: ?*const fn (ptr: *anyopaque, slot: u32, bits: []const u32) void = null,
         /// After `prefill`: the prompt rows the slot took from kept state (its first row computed is this one).
@@ -76,6 +101,16 @@ pub const Target = struct {
     /// The slot's prompt images for its next `prefill`; error.NoImages when the target has no image path.
     pub fn setImages(t: Target, slot: u32, images: []const lanes.stream.Image) !void {
         return (t.vtable.images orelse return error.NoImages)(t.ptr, slot, images);
+    }
+
+    /// The request's prompt cache key for its next `prefill` (a target with no key hook ignores it).
+    pub fn setKey(t: Target, slot: u32, key: []const u32) !void {
+        if (t.vtable.key) |f| return f(t.ptr, slot, key);
+    }
+
+    /// The request's cut hints for its next `prefill` (a target with no marks hook ignores them).
+    pub fn setMarks(t: Target, slot: u32, m: Marks) !void {
+        if (t.vtable.marks) |f| return f(t.ptr, slot, m);
     }
 
     /// The prompt rows the slot's last `prefill` took from kept state (0: none, or a target that keeps none).
@@ -185,8 +220,8 @@ pub const Target = struct {
 /// One slot of a DSpark pass: its anchor (the pending token) at P and the keyed draft parameters.
 pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: dspark.Params };
 
-/// One slot's pass results: `block` drafts and confidences; for trees also candidates and pre-Markov base logits.
-pub const Proposal = struct { drafts: []u32, conf: []f32, cand: ?[]i32 = null, base: ?[]f32 = null };
+/// One slot's pass results: `block` drafts and confidences; optional coupled-Gumbel margins & EMC proposals; for trees also candidates and pre-Markov base logits.
+pub const Proposal = struct { drafts: []u32, conf: []f32, margin: ?[]f32 = null, emc: ?[]EmcProposal = null, cand: ?[]i32 = null, base: ?[]f32 = null };
 
 pub const Pass = struct {
     ptr: *anyopaque,
@@ -207,7 +242,13 @@ pub const Pass = struct {
         collect: ?*const fn (ptr: *anyopaque, out: []Proposal) anyerror!void = null,
         /// Before a speculated pass's verify window: start from its device pick (`sampled`: keyed). Null: none.
         arm: ?*const fn (ptr: *anyopaque, slot: u32, start: u64, rows: u32, sampled: bool) void = null,
+        /// Optional common draft width hint set by rank 0 before arming or proposing a multi-slot round.
+        set_width: ?*const fn (ptr: *anyopaque, width: u32) void = null,
     };
+
+    pub fn setWidth(p: Pass, width: u32) void {
+        if (p.vtable.set_width) |f| f(p.ptr, width);
+    }
 
     pub fn ingest(p: Pass, slot: u32, start: u64, taps: Taps, rows: []const u32) !void {
         return p.vtable.ingest(p.ptr, slot, start, taps, rows);

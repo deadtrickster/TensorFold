@@ -11,15 +11,29 @@ const Value = json.Value;
 
 pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
     const tools = r.plan.input.tools;
-    if (tools.len == 0) return null;
+    if (tools.len == 0) {
+        if (r.plan.input.suppressesTools()) {
+            const s = try tool_parse.stripSuppressed(r.a, reply.content);
+            if (s.suppressed > 0 or s.incomplete > 0) {
+                reply.content = s.content;
+                log.line("warning: suppressed {d} tool envelopes under tool_choice \"none\" ({d} incomplete)", .{ s.suppressed, s.incomplete });
+                if (reply.runtime == .object) {
+                    if (s.suppressed > 0) try reply.runtime.object.put(r.a, "suppressed_tool_calls", try json.intValue(r.a, s.suppressed));
+                    if (s.incomplete > 0) try reply.runtime.object.put(r.a, "incomplete_tool_calls", try json.intValue(r.a, s.incomplete));
+                }
+            }
+        }
+        return null;
+    }
     if (reply.native_tool_format) {
         const found = reply.native_calls;
         const calls = (if (r.turn != null) cortheon.clientCalls(found) else found) orelse return null;
         reply.content = try r.plan.policy.parsedContent(r.a, reply.content);
         if (!reply.native_cut_calls) reply.finish_reason = finished(reply.finish_reason);
         reply.tool_calls_streamed = false;
-        const kept = if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls;
+        const kept = try withoutCut(r, if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls, reply.native_cut_call);
         try complete(r, reply, kept, reply.native_cut_call);
+        if (kept.len == 0) return null;
         return if (@import("chat_inkling2.zig").enabled(r.srv)) try numbered(r, kept) else kept;
     }
     const parsed = try tool_parse.parse(r.a, reply.content, tools, r.plan.policy.maxCalls());
@@ -28,7 +42,7 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
         r.srv.metrics.keptToolCalls(r.srv.io, parsed.kept_unoffered, parsed.kept_malformed);
         if (reply.runtime == .object) try reply.runtime.object.put(r.a, "kept_tool_calls", try keptBlock(r.a, parsed));
     }
-    // max_tokens cut a call the stream had begun: the whole reply returns it cut too, as the stream did (#1238)
+    // max_tokens cut a call the stream had begun: the whole reply returns it cut too (#1238), but see ``withoutCut``
     const cut = if (!r.plan.policy.single and std.mem.eql(u8, reply.finish_reason, "length")) try tool_stream.cutCalls(r.a, reply.content, tools) else null;
     if (cut != null) reply.content = try tool_stream.cutProse(r.a, reply.content, tools);
     const found = cut orelse parsed.calls;
@@ -38,9 +52,10 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
         return null;
     };
     if (cut != null) {
-        const returned = try numbered(r, calls);
-        try complete(r, reply, returned, cut_call);
-        return returned;
+        const whole = try withoutCut(r, calls, cut_call);
+        try complete(r, reply, whole, cut_call);
+        if (whole.len == 0) return null;
+        return try numbered(r, whole);
     }
     reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
     reply.finish_reason = finished(reply.finish_reason);
@@ -53,6 +68,15 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
 /// Calls in a reply that ended on its own finish tool_calls; any other end (length, deadline, cancel, loop) stays.
 pub fn finished(reason: []const u8) []const u8 {
     return if (std.mem.eql(u8, reason, "stop")) "tool_calls" else reason;
+}
+
+/// The calls less the cut (last) one when its arguments do not parse, for chat/completions' whole reply alone.
+fn withoutCut(r: anytype, calls: []Value, cut: ?*json.Object) Allocator.Error![]Value {
+    const c = cut orelse return calls;
+    // a stream keeps its calls: deltas sent, or (native formats, tool_calls_streamed false) sent at its end from here
+    if (!r.withhold_cut_call or r.plan.stream or calls.len == 0 or calls[calls.len - 1] != .object or calls[calls.len - 1].object != c) return calls;
+    const args = if (calls[calls.len - 1].get("function")) |f| f.strField("arguments") orelse "" else "";
+    return if (try std.json.validate(r.a, args)) calls else calls[0 .. calls.len - 1];
 }
 
 /// A capped reply's complete call indices; object identity preserves the cut position after Cortheon filtering.

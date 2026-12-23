@@ -273,7 +273,7 @@ test "row mode: split KV's dense exchange reads the stacked split table; a union
 
 // -- 1M context, 4 slots, the served knobs ----
 
-/// The reference attention plan's entries a thread (512 threads, MAX_CL 8, 4096 a CTA); past 31 dtopk runs instead.
+/// The reference attention plan's entries a thread (512 threads, MAX_CL 8, 4096 a CTA); past 45 dtopk runs instead.
 fn pyEpt(nk: i64) i64 {
     const cl = @max(1, @min(8, std.math.divCeil(i64, nk, 4096) catch unreachable));
     var ept = @max(1, std.math.divCeil(i64, nk, cl * 512) catch unreachable);
@@ -304,12 +304,12 @@ fn pyExpect(cfg: *const Config, R: i64, end: i64, budget: i64) Counts {
             if (cand) x.block_keys += nb;
             x.counts += 1;
             if (nb > 1) x.blocks += nb;
-        } else if (pyEpt(nvis) <= 31) {
+        } else if (pyEpt(nvis) <= 45) {
             x.topk += 1; // attn_cuda.select (select_blocks: both jobs in one launch)
         } else {
             x.dtopk += 1; // dtopk.select
             if (cand) {
-                if (pyEpt(std.math.divCeil(i64, nvis, cfg.candidate_block_size) catch unreachable) <= 31) x.topk += 1 else x.dtopk += 1;
+                if (pyEpt(std.math.divCeil(i64, nvis, cfg.candidate_block_size) catch unreachable) <= 45) x.topk += 1 else x.dtopk += 1;
             }
         }
     }
@@ -317,7 +317,7 @@ fn pyExpect(cfg: *const Config, R: i64, end: i64, budget: i64) Counts {
 }
 
 fn servedOptions(limit: i64) block.Options {
-    var o: block.Options = .{ .limit = limit, .r1 = true, .expert_topp = 0.85, .index_budget = 64 << 20, .rows = true, .rope_rows = limit + 2048 };
+    var o: block.Options = .{ .limit = limit, .r1 = true, .expert_topp = 0.85, .index_budget = 64 << 20, .rows = true, .rope_rows = limit + 2048, .short_idx_skip = false };
     o.pool = poolOf(limit, false);
     return o;
 }
@@ -560,8 +560,81 @@ test "TF_DSV41_ROUND_GRAPH=split on the served row window: head + tail = the win
     };
 }
 
+test "short_idx_skip (0050): skips all 8 indexers at <=512, ratio-2 (3) at <=1024, 0 at >1024, and rewrites iota_vis in rowmode" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w = try widths(a);
+    const cfg: Config = .{};
+    var backbone: [40]u32 = undefined;
+    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
+    var o: block.Options = .{ .limit = 8192, .r1 = true, .expert_topp = 0.85, .branches = true, .short_idx_skip = true };
+    o.pool = poolOf(o.limit, false);
+    const pts = o.pool.?.pts;
+    const s: graphs.Settings = .{};
+    const cases = [_]struct { last: u64, want_iota: usize, want_scores: usize }{
+        .{ .last = 100, .want_iota = 8, .want_scores = 0 },
+        .{ .last = 600, .want_iota = 3, .want_scores = 5 },
+        .{ .last = 1500, .want_iota = 0, .want_scores = 8 },
+    };
+    for (cases) |tc| {
+        const ctx = graphs.bucketOf(tc.last, s.bucket, s.grow);
+        const start = graphs.emitStart(4, ctx, s, @intCast(o.limit));
+        const one = try block.emit(a, &cfg, &w, o, &backbone, 4, start, true);
+        const rows = try rowmode.transform(a, one, 4, .{ .slots = S, .rmax = rmax, .pts = pts });
+        var n_iota: usize = 0;
+        var n_scores: usize = 0;
+        for (rows) |c| {
+            if (c.glue and std.mem.eql(u8, c.name, "glue.iota_vis")) {
+                n_iota += 1;
+                try testing.expectEqualStrings(rowmode.table_role, c.args[2].arg.t.role.buf);
+            }
+            if (c.triton and (std.mem.eql(u8, c.name, "_scores") or std.mem.eql(u8, c.name, "_scores_b"))) {
+                n_scores += 1;
+            }
+        }
+        try testing.expectEqual(tc.want_iota, n_iota);
+        try testing.expectEqual(tc.want_scores, n_scores);
+    }
+}
+
 test {
     _ = graphs; // graphs.zig's own tests (the room rule, the bucket ends)
     _ = @import("forms_inplace.zig"); // TF_DSV41_FORMS_INPLACE's binding
     _ = @import("ex_stacks.zig"); // TF_DSV41_EX_STACKS's pairs and binding
+}
+
+test "index top-k MAXEPT=45 keeps 126,977..184,320 keys in CUDA and falls back to dtopk at 184,321" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w = try widths(a);
+    const cfg: Config = .{};
+    var backbone: [40]u32 = undefined;
+    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
+    const o = servedOptions(1 << 20);
+    const pts = o.pool.?.pts;
+
+    const topk = @import("dsv41_kernels").ops.topk;
+    try testing.expectEqual(@as(usize, 45), topk.MAXEPT);
+    try testing.expectEqual(@as(u32, 92_160), topk.smem(topk.MAXEPT));
+
+    const cases = [_]struct { end: i64, expect_dtopk: bool }{
+        .{ .end = 126_976, .expect_dtopk = false },
+        .{ .end = 126_977, .expect_dtopk = false },
+        .{ .end = 184_320, .expect_dtopk = false },
+        .{ .end = 184_321, .expect_dtopk = true },
+    };
+    for (cases) |tc| {
+        const one = try block.emit(a, &cfg, &w, o, &backbone, 1, tc.end - 1, true);
+        const rows = try rowmode.transform(a, one, 1, .{ .slots = S, .rmax = rmax, .pts = pts });
+        const n = try checkProgram(one, rows, 1, pts);
+        try expectSelections(n, pyExpect(&cfg, 1, tc.end, o.index_budget));
+        if (tc.expect_dtopk) {
+            try testing.expect(n.dtopk > 0);
+        } else {
+            try testing.expectEqual(@as(usize, 0), n.dtopk);
+            try testing.expect(n.topk > 0);
+        }
+    }
 }

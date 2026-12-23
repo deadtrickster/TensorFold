@@ -221,14 +221,18 @@ pub fn lateBreaks(a: Allocator, sp: *const Spelling) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for ([_][]const []const u8{
         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=\"yes\">a", sp.param_close, sp.invoke_close, sp.close },
-        &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\">a", sp.param_close, sp.invoke_close, sp.close },
+        &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=>a", sp.param_close, sp.invoke_close, sp.close },
         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "n\" string=\"false\">{oops", sp.param_close, sp.param_open, "q", q, "b", sp.param_close, sp.invoke_close, sp.close },
         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "<tool_call><function=lookup></function></tool_call>" }, // never closed
         &.{ first, sp.close }, // the block closed with its invoke open
         &.{ first, other_invoke.invoke_close, sp.close }, // another spelling's invoke closer
         &.{ first, "x", sp.param_open, "n", q, "b", sp.param_close, sp.invoke_close, sp.close }, // text between parameters
         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "a", sp.invoke_close, "b", sp.param_close, sp.invoke_close, sp.close },
-        &.{ sp.open, sp.invoke_open, "lookup\">", other.param_open, "q", q, "a", other.param_close, sp.invoke_close, sp.close },
+        if (sp == &spellings[2])
+            // function_calls accepts either all-spaced or all-unspaced parameters, never mixed in one block
+            &.{ first, other.param_open, "n", q, "b", other.param_close, sp.invoke_close, sp.close }
+        else
+            &.{ sp.open, sp.invoke_open, "lookup\">", other.param_open, "q", q, "a", other.param_close, sp.invoke_close, sp.close },
         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "a", other.param_close, other_invoke.invoke_close, other.close },
     }) |parts| try out.append(a, try std.mem.concat(a, u8, parts));
     return out.items;

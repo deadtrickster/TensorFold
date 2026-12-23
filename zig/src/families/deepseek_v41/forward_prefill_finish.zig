@@ -45,7 +45,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
         @memcpy(t.ids[0..t.len], f.slot.tail[0..t.len]);
         try all.appendSlice(a, sg.ids);
     }
-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return error.Unsupported;
+    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return error.Unsupported;
     const cs = try block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, layers, spans, if (replay) .encoder else .whole);
     try ready(f);
     // the pages of every segment's positions, before any launch (each on its slot's table)
@@ -92,7 +92,7 @@ pub fn runnable(f: *Forward, segs: []const MultiSeg) !bool {
         sp.* = .{ .slot = sg.slot, .start = @intCast(sg.start), .n = @intCast(sg.ids.len) };
         try all.appendSlice(a, sg.ids);
     }
-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
+    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return false;
     _ = block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, layers, spans, if (replay) .encoder else .whole) catch |e| switch (e) {
         error.Unsupported => return false,
         else => return e,
@@ -114,7 +114,7 @@ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
         sp.* = .{ .slot = sg.slot, .start = @intCast(sg.start), .n = @intCast(sg.ids.len) };
         try all.appendSlice(a, sg.ids);
     }
-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
+    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return false;
     _ = block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, try decoderLayers(f, try f.backbone(a)), spans, .decoder) catch |e| switch (e) {
         error.Unsupported => return false,
         else => return e,

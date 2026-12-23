@@ -8,8 +8,8 @@ const Arg = calls.Arg;
 const Emitter = block.Emitter;
 const Norm = block.Emitter.Norm;
 
-/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 31 entries a selection runs the Triton dtopk instead.
-const topk_max_ept: i64 = 31;
+/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 45 entries (184,320 keys) a selection runs the Triton dtopk instead.
+const topk_max_ept: i64 = 45;
 
 /// topk.plan: (cluster CTAs, entries a thread) for `nk` entries.
 fn topkPlan(nk: i64, cl_in: ?i64) [2]i64 {
@@ -34,9 +34,41 @@ pub fn ticketLen(e: *const Emitter) i64 {
     return if (e.o.r1 or e.o.r1_sig) 1024 else 256;
 }
 
-/// attn_cuda.split: CTAs a chunk with `r1` (ATTN_SPLIT 4 up to ATTN_SPLIT_ROWS = 2 rows, 1 above)
+var attn_split_rows_cached: ?i64 = null;
+var attn_split_swa_rows_cached: ?i64 = null;
+var draft_attn_split_rows_cached: ?i64 = null;
+var attn_split_p2_cached: ?bool = null;
+
+fn readSplitP2() bool {
+    if (attn_split_p2_cached) |v| return v;
+    const v = @import("sys").environment.read(bool, "TF_DSV41_ATTN_SPLIT_P2", true) catch true;
+    attn_split_p2_cached = v;
+    return v;
+}
+
+fn readSplitRows(cache: *?i64, comptime name: [:0]const u8, default: i64) i64 {
+    if (cache.*) |v| return v;
+    const v: i64 = @intCast((@import("sys").environment.read(?u32, name, null) catch null) orelse @as(u32, @intCast(default)));
+    cache.* = v;
+    return v;
+}
+
+/// attn_cuda.split: CTAs a chunk with `r1` (ATTN_SPLIT 4 up to TF_DSV41_ATTN_SPLIT_ROWS = 2 rows, 1 above)
 pub fn attnSplit(n: i64) i64 {
-    return if (n <= 2) 4 else 1;
+    return if (n <= readSplitRows(&attn_split_rows_cached, "TF_DSV41_ATTN_SPLIT_ROWS", 2)) 4 else 1;
+}
+
+pub fn attnSplitFor(n: i64, swa_only: bool) i64 {
+    if (!swa_only and n == 2 and readSplitP2()) return 2;
+    const lim = if (swa_only)
+        readSplitRows(&attn_split_swa_rows_cached, "TF_DSV41_ATTN_SPLIT_SWA_ROWS", 2)
+    else
+        readSplitRows(&attn_split_rows_cached, "TF_DSV41_ATTN_SPLIT_ROWS", 2);
+    return if (n <= lim) 4 else 1;
+}
+
+pub fn draftAttnSplit(n: i64) i64 {
+    return if (n <= readSplitRows(&draft_attn_split_rows_cached, "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", 2)) 4 else 1;
 }
 
 /// The indexer: query projection and rope, scores over the keys, top-k (and a candidate source's blocks).
@@ -60,7 +92,9 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
     const src = if (reindex) e.cfg.kvSource(L).? else L;
     const ratio: i64 = e.cfg.compressRatio(src);
     const cbs: i64 = e.cfg.candidate_block_size;
-    const nk: i64 = if (reindex) @as(i64, e.cfg.candidate_blocks) * cbs else @divFloor(e.end(), ratio);
+    const full_nk: i64 = @as(i64, e.cfg.candidate_blocks) * cbs;
+    const vis_nk: i64 = @divFloor(e.end(), ratio);
+    const nk: i64 = if (reindex) @min(full_nk, std.mem.alignForward(i64, @max(vis_nk, 1), 64)) else vis_nk;
     const cand = try e.buf("w.cand", .{}, .i32, &.{ n, e.cfg.candidate_blocks });
     // the materialised scores + sort keys within the index budget, else row blocks through `_keys`
     if (reindex) {
@@ -177,7 +211,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, 
     const k: i64 = e.cfg.index_topk;
     const pl = topkPlan(nk, null);
     if (pl[1] > topk_max_ept) {
-        // past attn_cuda's plan limit (8 x 512 x 31 entries): Triton _dtopk with counts, then candidate blocks
+        // past attn_cuda's plan limit (8 x 512 x 45 entries): Triton _dtopk with counts, then candidate blocks
         if (reindex) return error.Unsupported;
         try e.triton(dtopk, .{ n, 1, 1 }, &.{
             .{ .name = "S", .arg = scores },             .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
@@ -195,7 +229,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, 
         const nb = std.math.divCeil(i64, nk, cbs) catch unreachable;
         const bp = topkPlan(nb, null);
         if (bp[1] > topk_max_ept) {
-            // past 8 x 512 x 31 blocks too (positions past ~1,015,808): dtopk.blocks (_dtopk mode 2, no counts)
+            // past 8 x 512 x 45 blocks too (positions past ~1,474,560): dtopk.blocks (_dtopk mode 2, no counts)
             const cb: i64 = e.cfg.candidate_blocks;
             return e.triton(dtopk, .{ n, 1, 1 }, &.{
                 .{ .name = "S", .arg = scores },              .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
