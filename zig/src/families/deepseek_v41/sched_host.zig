@@ -207,7 +207,10 @@ pub const SchedHost = struct {
     }
 
     fn after(ctx: *anyopaque, piece_s: f64, decode_s: f64) void {
-        self(ctx).p.after(piece_s, decode_s);
+        const h = self(ctx);
+        h.p.after(piece_s, decode_s);
+        // a turn's end is saved before the next pass looks up the store, or the next turn misses it (0136)
+        if (h.gt.f.keep_reply) h.gt.settleReleases();
     }
 
     /// Rank 0 waits for the piece's GPU work (all ranks run the leader's plan in the same order).
