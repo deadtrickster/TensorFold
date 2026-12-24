@@ -231,6 +231,8 @@ pub const SchedHost = struct {
         h.p.after(piece_s, decode_s);
         // rank 0's launches run ahead of its card by a part of a group; a failure is told again by the next piece
         if (h.p.watchful()) h.gt.f.runner.stream.synchronize() catch |e| std.log.warn("round sync failed: {t}", .{e});
+        // a turn's end is saved before the next pass looks up the store, or the next turn misses it (0136)
+        if (h.gt.f.keep_reply) h.gt.settleReleases();
     }
 
     /// The lane host lends its writing rounds for a round's pieces, or takes them back.
