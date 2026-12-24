@@ -239,6 +239,38 @@ test "structure field: strict tools under auto name tool_choice" {
     try std.testing.expectEqualStrings("tool_choice", structure.field);
 }
 
+test "structure field: tool_choice none on DeepSeek holds the answer off the call opener" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const g = arena.allocator();
+    var stub: Stub = .{};
+    var compile: Compile = .{};
+    var compiler = compile.compiler();
+    var text: Text = .{};
+    var t = text.text();
+    t.native_deepseek = true;
+    const srv = try Server.init(a, std.testing.io, stub.engine(), t, .{ .served_name = "m", .model_ids = &.{"m"} }, null);
+    defer srv.deinit();
+    srv.info.structures = true;
+    srv.grammars = &compiler;
+    var cx: errors.Cx = .{ .a = g };
+    var request: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
+    try srv.noCallStructure(&cx, false, &request);
+    const structure = request.structure orelse return error.TestExpectedStructure;
+    try std.testing.expectEqualStrings("structural_tag", @tagName(structure.kind));
+    try std.testing.expectEqualStrings("tool_choice", structure.field);
+    try std.testing.expect(std.mem.indexOf(u8, structure.text, "<｜DSML｜") != null);
+
+    // a grammar the request already asked for is kept, and a non-DeepSeek template gets none
+    var asked: api.Request = .{ .prompt = &.{1}, .max_tokens = 200, .structure = .{ .kind = .json, .field = "response_format" } };
+    try srv.noCallStructure(&cx, false, &asked);
+    try std.testing.expectEqualStrings("response_format", asked.structure.?.field);
+    srv.text.native_deepseek = false;
+    var plain: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
+    try srv.noCallStructure(&cx, false, &plain);
+    try std.testing.expect(plain.structure == null);
+}
+
 test "structure field: the refusal still names the backend" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
