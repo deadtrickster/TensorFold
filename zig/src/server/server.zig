@@ -368,6 +368,16 @@ pub const Server = struct {
         try budgetStructure(cx, f, request);
     }
 
+    /// tool_choice "none" with the tools still in the prompt (#272): any text, never a DSML call.
+    /// Without a grammar compiler the calls the model writes are only cut from the reply, as before.
+    pub fn noCallStructure(srv: *Server, cx: *Cx, thinking: bool, request: *api.Request) errors.Refused!void {
+        if (request.structure != null or !srv.text.native_deepseek or !srv.info.capability(.structures)) return;
+        if (srv.grammarCompiler() == null) return;
+        var st = try srv.compiledStructure(cx, .structural_tag, tool_grammar.no_call, "tool_choice \"none\"", thinking);
+        st.field = "tool_choice";
+        request.structure = st;
+    }
+
     /// Give back a request's preparing count, and its grammar once the engine is done with it (or it was never sent).
     pub fn release(srv: *Server, preparing: bool, request: ?api.Request) void {
         if (preparing) _ = srv.preparing.fetchSub(1, .acq_rel);

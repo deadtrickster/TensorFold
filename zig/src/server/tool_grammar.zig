@@ -114,6 +114,9 @@ pub fn autoAllEnv() !bool {
     return @import("sys").environment.read(bool, "TF_DSV41_TOOL_GRAMMAR", false);
 }
 
+/// The answer under tool_choice "none" on DeepSeek: any text without the DSML call opener.
+pub const no_call = "{\"type\":\"structural_tag\",\"format\":{\"type\":\"any_text\",\"excludes\":[\"<｜DSML｜\"]}}";
+
 /// Whether an auto reply offering `tools` gets a grammar: a tool marked "strict": true, or `all` are held.
 pub fn autoWanted(tools: []const Value, all: bool) bool {
     if (tools.len == 0) return false;
