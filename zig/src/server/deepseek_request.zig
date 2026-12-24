@@ -33,6 +33,21 @@ pub fn message(cx: *errors.Cx, m: json.Value) errors.Refused!void {
         return cx.refuse("a tool message must contain a tool_call_id string");
 }
 
+/// Under tool_choice "none" the tools stay in the prompt (#272), so the model still reaches for them. A reminder
+/// after the last message says calls are off; it sits past every kept prefix, so the cache stays warm.
+pub const no_call_reminder = "Tool calls are disabled for this reply. Do not call any tool; answer in plain text.";
+
+pub fn withNoCallReminder(a: std.mem.Allocator, messages: json.Value) std.mem.Allocator.Error!json.Value {
+    if (messages != .array) return messages;
+    const o = try json.newObject(a);
+    try o.put(a, "role", .{ .string = "latest_reminder" });
+    try o.put(a, "content", .{ .string = no_call_reminder });
+    const out = try a.alloc(json.Value, messages.array.len + 1);
+    @memcpy(out[0..messages.array.len], messages.array);
+    out[messages.array.len] = .{ .object = o };
+    return .{ .array = out };
+}
+
 fn tools(cx: *errors.Cx, value: ?json.Value) errors.Refused!void {
     const list = value orelse return;
     if (list == .null) return;

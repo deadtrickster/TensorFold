@@ -515,7 +515,6 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
         return cx.refuse("kv_transfer_params.mcdma_handoff: max_tokens/max_completion_tokens must be at most 1; this request exports a prompt state");
     if (request.handoff != null) request.max_tokens = @min(request.max_tokens, 1);
     try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, rendered.ids, input.tools, &request);
-    if (input.suppressesTools()) try srv.noCallStructure(cx, reasoning, &request);
     server_mod.nameStructure(input.format, &request);
     errdefer srv.release(false, request);
     if (reasoning) {
