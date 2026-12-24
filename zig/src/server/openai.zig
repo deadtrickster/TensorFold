@@ -142,6 +142,8 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
         input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, req_tools, req_choice) else try tool_specs.active(cx, req_tools, req_choice);
         if (tool_specs.choiceDisables(req_choice)) {
             input.prompt_tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").rendered(cx, req_tools, req_choice) else try tool_specs.rendered(cx, req_tools, req_choice);
+            if (srv.text.native_deepseek and input.suppressesTools() and !input.prefill)
+                input.messages = try @import("deepseek_request.zig").withNoCallReminder(cx.a, input.messages);
         }
         input.prediction = parsePrediction(cx.a, body.get("prediction"));
     } else if (body.get("messages")) |m| if (m == .array and m.array.len > 0) {
