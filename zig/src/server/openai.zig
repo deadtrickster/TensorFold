@@ -484,13 +484,13 @@ pub const Run = struct {
             s.pending.clearRetainingCapacity();
         }
 
-        /// A prompt's progress (``return_progress``) as a chunk with no choices, which a client reading choices skips.
+        /// A prompt's progress (``return_progress``) as llama.cpp's server sends it (``prompt_progress.put``).
         fn progress(ctx: *anyopaque, p: @import("engine_api").Progress) error{Closed}!void {
             const s: *StreamSink = @ptrCast(@alignCast(ctx));
             if (!s.opened) return; // nothing goes before the stream's head
             if (s.run.out.vt.progress) |own| return own(s.run.out.ctx, p);
             const c = s.run.chunk(null, null) catch return error.Closed;
-            @import("prompt_progress.zig").put(s.run.a, c.object, p) catch return error.Closed;
+            @import("prompt_progress.zig").put(s.run.a, c.object, p, s.run.is_chat) catch return error.Closed;
             return s.run.emit(c);
         }
 

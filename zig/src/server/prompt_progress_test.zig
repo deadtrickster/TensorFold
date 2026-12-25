@@ -157,7 +157,14 @@ test "prompt progress: each count streams once, in order, before the reply's fir
                     try std.testing.expectEqual(@as(?i64, 4), c.get("cached").?.int64());
                     try shown.append(a, c.get("done").?.int64().?);
                     if (f.event == null) {
-                        try std.testing.expectEqual(@as(usize, 0), f.data.get("choices").?.array.len);
+                        // llama.cpp's shape beside ours: one choice that writes nothing
+                        try std.testing.expectEqual(@as(usize, 1), f.data.get("choices").?.array.len);
+                        try std.testing.expectEqualStrings("", textOf(f));
+                        const llama = f.data.get("prompt_progress").?;
+                        try std.testing.expectEqual(@as(?i64, 32), llama.get("total").?.int64());
+                        try std.testing.expectEqual(@as(?i64, 4), llama.get("cache").?.int64());
+                        try std.testing.expectEqual(c.get("done").?.int64(), llama.get("processed").?.int64());
+                        try std.testing.expect(llama.get("time_ms") != null);
                         try std.testing.expectEqualStrings(json.strOr(frames[0].data.get("id")), json.strOr(f.data.get("id")));
                     }
                 }

@@ -80,6 +80,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
     const Box = struct {
         mutex: std.Io.Mutex = .init,
         tokens: std.ArrayList(u32) = .empty,
+        shown: std.ArrayList(u32) = .empty, // progress counts, before any token
         done: ?Reason = null,
         fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
             const b: *@This() = @ptrCast(@alignCast(ctx));
@@ -87,6 +88,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
             defer b.mutex.unlock(std.testing.io);
             switch (e.*) {
                 .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
+                .progress => |p| if (b.tokens.items.len == 0 and p.total == 10 and p.cached == 0) b.shown.append(gpa, p.done) catch {},
                 .finished => |f| b.done = f.reason,
                 else => {},
             }
@@ -108,7 +110,9 @@ test "a round planner: prompts in pieces between the other streams' decode round
     var b2: Box = .{};
     defer b1.tokens.deinit(gpa);
     defer b2.tokens.deinit(gpa);
-    const r1: Request = .{ .prompt = &p1, .max_tokens = 40 };
+    defer b1.shown.deinit(gpa);
+    defer b2.shown.deinit(gpa);
+    const r1: Request = .{ .prompt = &p1, .max_tokens = 40, .return_progress = true };
     const r2: Request = .{ .prompt = &p2, .max_tokens = 12 };
     const e = host.engine();
     // both queued before the first round, so the second waits whatever the scheduler does
@@ -133,6 +137,9 @@ test "a round planner: prompts in pieces between the other streams' decode round
     }
     try std.testing.expectEqual(@as(usize, 40), b1.tokens.items.len);
     try std.testing.expectEqual(@as(usize, 12), b2.tokens.items.len);
+    // return_progress: each piece's end, then the whole prompt; none for the request that did not ask
+    try std.testing.expectEqualSlices(u32, &.{ 3, 6, 9, 10 }, b1.shown.items);
+    try std.testing.expectEqual(@as(usize, 0), b2.shown.items.len);
     // the second prompt waited queued, then ran its pieces while the first decoded
     try std.testing.expect(pl.waits > 0 and pl.mixed >= 3);
     try std.testing.expectEqual(@as(usize, 3 + 4), target.pieces_run);

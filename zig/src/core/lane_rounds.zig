@@ -7,6 +7,7 @@ const lane_stream = @import("lane_stream.zig");
 const learn = @import("lane_host_learn.zig");
 const status = @import("lane_host_status.zig");
 const ends = @import("lane_host_end.zig");
+const progress = @import("lane_host_progress.zig");
 const rows_host = @import("lane_host_rows.zig");
 const pressure = @import("lane_host_pressure.zig");
 const load = @import("lane_host_load.zig");
@@ -178,6 +179,13 @@ fn round(h: *LaneHost, rd: Rounds) bool {
                 n += 1;
             }
             if (n > 0) if (h.core.pieces(list[0..n])) |_| {
+                // progress before any drop below frees a job: only for jobs none of whose pieces failed
+                for (jobs[0..n], list[0..n]) |job, p| {
+                    const hurt = for (jobs[0..n], own[0..n]) |other, y| {
+                        if (other == job and y != null) break true;
+                    } else false;
+                    if (!hurt) progress.piece(job, p.end);
+                }
                 // a piece that failed by itself: its request ends, the round's others have their rows
                 for (jobs[0..n], own[0..n], 0..) |job, x, i| if (x) |e| {
                     const seen = for (jobs[0..i], own[0..i]) |previous, y| {
@@ -205,7 +213,9 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         h.core.piece(&job.stream, piece.start, piece.end, piece.save) catch |e| {
             ends.failed(h, e);
             dropPiece(h, job, h.words(e));
+            continue;
         };
+        progress.piece(job, piece.end);
     }
     if (lend) |f| f(rd.ctx, null);
     if (writers.failed) |e| {

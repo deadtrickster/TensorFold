@@ -95,8 +95,9 @@ pub const Reason = enum { stop, length, cancelled, failed, silence };
 pub const speech_guard = @import("speech_guard.zig");
 
 pub const Stats = @import("engine_stats.zig").Stats;
-/// ``done`` of a prompt's ``total`` rows are in the cache, ``cached`` of them restored from a kept prefix.
-pub const Progress = struct { done: u32, total: u32, cached: u32 };
+/// ``done`` of a prompt's ``total`` rows are in the cache, ``cached`` of them restored from a kept prefix;
+/// ``time_ms`` since its prompt pass began.
+pub const Progress = struct { done: u32, total: u32, cached: u32, time_ms: u64 = 0 };
 
 /// A failed reply's machine-readable cause, independent of its human-facing message.
 pub const FailureCode = enum { handover_not_loaded };

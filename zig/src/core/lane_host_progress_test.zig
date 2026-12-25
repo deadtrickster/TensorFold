@@ -14,6 +14,8 @@ const Seen = struct {
     counts: std.ArrayList(api.Progress) = .empty,
     tokens: std.ArrayList(u32) = .empty,
     done: std.atomic.Value(u32) = .init(0),
+    last_ms: u64 = 0,
+    backwards: bool = false, // a count's time_ms below the one before it
 
     fn event(ptr: *anyopaque, _: api.Id, value: *const api.Event) void {
         const s: *Seen = @ptrCast(@alignCast(ptr));
@@ -21,7 +23,11 @@ const Seen = struct {
         defer s.mutex.unlock(t.io);
         const kind: u8 = switch (value.*) {
             .progress => |p| blk: {
-                s.counts.append(a, p) catch {};
+                var counted = p;
+                counted.time_ms = 0; // the counts are compared; the clock reading is checked by `sameTimes`
+                s.counts.append(a, counted) catch {};
+                if (p.time_ms < s.last_ms) s.backwards = true;
+                s.last_ms = p.time_ms;
                 break :blk 'p';
             },
             .prefilled => 'c',
@@ -57,6 +63,7 @@ const Seen = struct {
             try t.expectEqual(total, p.total);
             if (i > 0) try t.expect(p.done > s.counts.items[i - 1].done);
         }
+        try t.expect(!s.backwards);
         try t.expectEqual(total, s.counts.items[s.counts.items.len - 1].done);
         const first_other = std.mem.indexOfNone(u8, s.kinds.items, "p") orelse return error.TestUnexpectedResult;
         try t.expectEqual(s.counts.items.len, first_other); // every count before the prefilled event and any token
