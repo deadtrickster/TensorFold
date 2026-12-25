@@ -46,6 +46,10 @@ pub const Options = struct {
     disk_thread: bool = false,
     /// TF_DSV41_SESSION_KEEP_REPLY (default 1): the served shape saves a turn's end, the reply included
     keep_reply: bool = true,
+    /// TF_DSV41_SESSION_STOP_S (default 60; 0: off): a planned stop parks idle chats to NVMe for up to this long
+    stop_s: u32 = 60,
+    /// TF_DSV41_SESSION_STOP_GIB: bytes the stop writes at most (null: 90% of the NVMe budget, so no trim takes them)
+    stop_bytes: ?u64 = null,
 };
 
 fn flag(name: [:0]const u8) !bool {
@@ -88,6 +92,8 @@ pub fn optionsFromEnv() !Options {
         return error.InvalidEnvironment;
     }
     o.keep_reply = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_KEEP_REPLY", o.keep_reply);
+    o.stop_s = try @import("sys").environment.read(u32, "TF_DSV41_SESSION_STOP_S", o.stop_s);
+    if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_STOP_GIB", null)) |v| o.stop_bytes = @intFromFloat(v * (1 << 30));
     return o;
 }
 
@@ -129,6 +135,10 @@ pub const Sessions = struct {
     disk_thread: bool = false,
     /// the restore `startRestore` began for the operation at hand
     restoring: ?*sessions.jobs.Job = null,
+    /// a planned stop's limits (Options.stop_s, stop_bytes) and the files it parked or found, most recent first
+    stop_s: u32 = 60,
+    stop_bytes: ?u64 = null,
+    stop_keys: std.ArrayList(sessions.prefix.Digest) = .empty,
 
     pub const DsSet = struct { ctx: *anyopaque, set: *const fn (ctx: *anyopaque, slot: u32, valid: u64) void, get: ?*const fn (*anyopaque, u32) u64 = null };
 
@@ -218,12 +228,14 @@ pub const Sessions = struct {
         s.store = try Store.init(gpa, io, &kx.pool, kx.dev.store(), s.disk, policy(o));
         errdefer s.store.deinit();
         s.disk_thread = o.disk_thread and s.disk != null;
+        s.stop_s = o.stop_s;
+        s.stop_bytes = o.stop_bytes;
         if (f.comm.world() > 1) s.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
         if (s.disk != null) {
             const kept = if (s.agreement) |*a| try s.store.reconcileSplit(a.peer()) else try s.store.reconcile();
             if (!quiet and kept > 0 and f.comm.rank() == 0) std.log.scoped(.dsv41).info("sessions: reconciled {d} saved conversations from NVMe", .{kept});
         }
-        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn, .rewind = rewindFn };
+        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn, .rewind = rewindFn, .park = parkFn };
         return s;
     }
 
@@ -285,6 +297,64 @@ pub const Sessions = struct {
         try s.applyAdmit(@intCast(msg[1]), ids.items);
     }
 
+    fn parkFn(ptr: *anyopaque, id: ?u32) anyerror!void {
+        const s: *Sessions = @ptrCast(@alignCast(ptr));
+        if (id) |x| try s.parkIdle(x) else s.stampParked();
+    }
+
+    pub const StopPark = struct { idle: u32 = 0, parked: u32 = 0, bytes: u64 = 0, ns: u64 = 0, cut: ?[]const u8 = null };
+
+    /// Rank 0 at a planned stop, after the drain: idle chats parked to NVMe, most recently used first, within the
+    /// time and byte limits, every rank in the leader's order. A chat a file already holds costs nothing.
+    pub fn parkOnStop(s: *Sessions) !StopPark {
+        var r: StopPark = .{};
+        const d = s.disk orelse return r;
+        if (s.stop_s == 0) return r;
+        var leaves: std.ArrayList(u32) = .empty;
+        defer leaves.deinit(s.gpa);
+        try s.store.idleLeavesNewestFirst(&leaves);
+        r.idle = @intCast(leaves.items.len);
+        const cap = s.stop_bytes orelse d.opts.budget / 10 * 9;
+        const t0 = @import("phases.zig").nowNs();
+        const deadline = t0 + @as(u64, s.stop_s) * std.time.ns_per_s;
+        for (leaves.items) |id| {
+            if (@import("phases.zig").nowNs() >= deadline) {
+                r.cut = "TF_DSV41_SESSION_STOP_S";
+                break;
+            }
+            if (r.bytes >= cap) {
+                r.cut = "TF_DSV41_SESSION_STOP_GIB";
+                break;
+            }
+            const before = d.stats.bytes_written;
+            try s.f.sendSessPark(id);
+            try s.parkIdle(id);
+            r.bytes += d.stats.bytes_written - before;
+            r.parked += 1;
+        }
+        try s.f.sendSessPark(null);
+        s.stampParked();
+        r.ns = @import("phases.zig").nowNs() - t0;
+        return r;
+    }
+
+    /// One idle entry to the NVMe tier (every rank): parked, or dropped when the tier refuses it or a rank's write fails.
+    fn parkIdle(s: *Sessions, id: u32) !void {
+        const d = s.disk orelse return error.NoDisk;
+        if (!s.store.index.has(id) or !s.store.entry(id).ram) return error.BadPlan;
+        const key = s.store.entry(id).key;
+        _ = try s.store.evict(id);
+        try s.settleParks();
+        if (d.get(key) != null) try s.stop_keys.append(s.gpa, key);
+    }
+
+    /// The stop's files restamped so a restart's scan orders them as they were used: the most recent newest.
+    fn stampParked(s: *Sessions) void {
+        const d = s.disk orelse return;
+        _ = d.stampNewestFirst(s.stop_keys.items);
+        s.stop_keys.clearRetainingCapacity();
+    }
+
     pub fn drain(s: *Sessions) !void {
         try s.f.runner.stream.synchronize();
         try s.kx.dev.io.synchronize();
@@ -301,6 +371,7 @@ pub const Sessions = struct {
         if (s.disk) |d| d.close();
         for (s.hist) |*h| h.deinit(s.gpa);
         for (s.keys) |*k| k.deinit(s.gpa);
+        s.stop_keys.deinit(s.gpa);
         s.names.deinit();
         s.gpa.destroy(s);
     }

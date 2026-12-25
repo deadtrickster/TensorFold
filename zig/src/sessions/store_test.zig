@@ -648,3 +648,60 @@ test "a changed prompt resumes inside a longer entry, at the page where they par
     try r.check(s, 1, cold.pos);
     _ = try s.releaseAll();
 }
+
+test "a planned stop: idle chats listed newest first, parked, and a restart's scan keeps that order" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(gpa, &tmp, "stop");
+    defer gpa.free(root);
+    const a = try chatIds(gpa, 1, 9 * page);
+    defer gpa.free(a);
+    const b = try chatIds(gpa, 2, 6 * page);
+    defer gpa.free(b);
+    const c = try chatIds(gpa, 3, 7 * page);
+    defer gpa.free(c);
+    var keys: std.ArrayList(@import("prefix.zig").Digest) = .empty;
+    defer keys.deinit(gpa);
+    {
+        var r: Rank = undefined;
+        try r.init(gpa, root, 1, 0, .{ .skip_covered = false, .delta = false });
+        defer r.deinit();
+        const s = try r.pool.newSlot(64 * page);
+        _ = try turn(gpa, &r, s, 1, a[0 .. 5 * page + 10]);
+        _ = try turn(gpa, &r, s, 2, b);
+        _ = try turn(gpa, &r, s, 3, c);
+        try testing.expectEqualStrings("ram", try turn(gpa, &r, s, 1, a[0 .. 8 * page + 3]));
+        try testing.expectEqual(@as(u64, 0), r.store.stats.parks);
+        var leaves: std.ArrayList(u32) = .empty;
+        defer leaves.deinit(gpa);
+        try r.store.idleLeavesNewestFirst(&leaves);
+        var pos: [3]u64 = undefined;
+        try testing.expectEqual(@as(usize, 3), leaves.items.len);
+        for (leaves.items, &pos) |id, *p| p.* = r.store.entry(id).pos;
+        try testing.expectEqualSlices(u64, &.{ 8 * page + 3, 7 * page, 6 * page }, &pos);
+        for (leaves.items) |id| {
+            const key = r.store.entry(id).key;
+            _ = try r.store.evict(id);
+            try r.store.settleAll();
+            try testing.expect(r.disk.get(key) != null);
+            try keys.append(gpa, key);
+        }
+        try testing.expectEqual(@as(u64, 3), r.store.stats.parks);
+        try testing.expectEqual(@as(u32, 3), r.disk.stampNewestFirst(keys.items));
+    }
+    var r: Rank = undefined;
+    try r.init(gpa, root, 1, 0, .{});
+    defer r.deinit();
+    try testing.expectEqual(@as(u32, 3), try r.store.reconcile());
+    // the tier's recency, oldest first: the reverse of the stop's order
+    var id = r.disk.oldest;
+    var i: usize = keys.items.len;
+    while (id != disk_mod.none) : (id = r.disk.recs.items[id].newer) {
+        i -= 1;
+        try testing.expectEqualSlices(u8, &keys.items[i], &r.disk.recs.items[id].key);
+    }
+    try testing.expectEqual(@as(usize, 0), i);
+    const s = try r.pool.newSlot(64 * page);
+    try testing.expectEqualStrings("disk", try turn(gpa, &r, s, 1, a));
+}

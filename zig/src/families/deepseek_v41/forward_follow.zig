@@ -40,6 +40,8 @@ pub const op_sess_prompt: i64 = 45;
 pub const op_sess_admit: i64 = 48;
 /// 49: [op, id, position, key words, ids...] a resume inside entry `id`, whose position is given, after `ids`
 pub const op_sess_rewind: i64 = 49;
+/// 50: [op, id] a planned stop parks idle entry `id` to the NVMe tier; [op, -1] the stop's parks are done
+pub const op_sess_park: i64 = 50;
 
 /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
 pub const op_pf_multi: i64 = 52;
@@ -201,6 +203,11 @@ pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32, key: []const u
     try f.link.?.send(msg.items);
 }
 
+/// Rank 0: a planned stop's park of entry `id` (null: the parks are done) to the followers, before running it.
+pub fn sendSessPark(f: *Forward, id: ?u32) !void {
+    if (f.leads()) try f.link.?.send(&.{ op_sess_park, if (id) |x| x else -1 });
+}
+
 pub fn dsResetOp() [1]i64 {
     return .{op_ds_reset};
 }
@@ -349,6 +356,12 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
             const x = f.sess orelse return error.BadPlan;
             const run_ = x.admit orelse return error.BadPlan;
             try run_(x.ptr, msg);
+        },
+        op_sess_park => {
+            const x = f.sess orelse return error.BadPlan;
+            const run_ = x.park orelse return error.BadPlan;
+            if (msg.len != 2 or msg[1] < -1 or msg[1] > std.math.maxInt(u32)) return error.BadPlan;
+            try run_(x.ptr, if (msg[1] < 0) null else @intCast(msg[1]));
         },
         op_pf_multi => {
             const ns: usize = @intCast(msg[1]);

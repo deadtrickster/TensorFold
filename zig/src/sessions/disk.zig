@@ -574,6 +574,22 @@ pub const Disk = struct {
         try d.free_recs.append(d.gpa, id);
     }
 
+    /// Files restamped a microsecond apart, the first newest, so a restart's `scan` orders them as `keys` does.
+    /// Returns how many took the stamp.
+    pub fn stampNewestFirst(d: *Disk, keys: []const Digest) u32 {
+        var ts: linux.timespec = undefined;
+        if (linux.errno(linux.clock_gettime(.REALTIME, &ts)) != .SUCCESS) return 0;
+        const now: i64 = @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+        var n: u32 = 0;
+        for (keys, 0..) |k, i| {
+            const ns = now - @as(i64, @intCast(i)) * std.time.ns_per_us;
+            var nb: [48]u8 = undefined;
+            const t = [2]linux.timespec{ linux.UTIME.OMIT, .{ .sec = @intCast(@divFloor(ns, std.time.ns_per_s)), .nsec = @intCast(@mod(ns, std.time.ns_per_s)) } };
+            if (linux.errno(linux.utimensat(d.dir.handle, fileName(k, "tfs", &nb), &t, 0)) == .SUCCESS) n += 1;
+        }
+        return n;
+    }
+
     /// Deletes a written file the index never took (Store: a park another rank could not write).
     pub fn discard(d: *Disk, key: Digest) void {
         var nb: [48]u8 = undefined;

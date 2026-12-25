@@ -620,6 +620,13 @@ pub const Store = struct {
         return @import("reconcile_split.zig").reconcile(s, peer);
     }
 
+    /// Idle RAM leaves, most recently used first: what a planned stop parks before the process exits.
+    pub fn idleLeavesNewestFirst(s: *Store, out: *std.ArrayList(u32)) !void {
+        out.clearRetainingCapacity();
+        var id = s.newest;
+        while (id != none) : (id = s.index.get(id).extra.older) if (s.idleLeaf(id)) try out.append(s.gpa, id);
+    }
+
     /// Idle resident chats and the pool bytes held by entries alone.
     pub fn resident(s: *Store) struct { chats: u32, bytes: u64 } {
         var n: u32 = 0;

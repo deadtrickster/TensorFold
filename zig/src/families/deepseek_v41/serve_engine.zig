@@ -449,6 +449,7 @@ pub const Served = struct {
             sh.deinit();
             gpa.destroy(sh);
         }
+        parkOnStop(s);
         s.m.f.stop() catch {}; // the followers' loops end
         if (s.phases) |x| {
             x.flush(gpa, s.io);
@@ -466,6 +467,21 @@ pub const Served = struct {
         gpa.destroy(s);
     }
 };
+
+/// A planned stop: idle chats to NVMe before the followers stop, so the next start resumes them (sessions_gpu.zig).
+fn parkOnStop(s: *Served) void {
+    const x = s.m.sessions orelse return;
+    s.m.ctx.makeCurrent() catch |err| {
+        std.log.scoped(.dsv41).warn("sessions: no park at stop: the context ({t})", .{err});
+        return;
+    };
+    const r = x.parkOnStop() catch |err| {
+        std.log.scoped(.dsv41).warn("sessions: park at stop failed ({t}); chats still in RAM are lost", .{err});
+        return;
+    };
+    if (r.idle == 0) return;
+    std.log.scoped(.dsv41).info("sessions: stop parked {d} of {d} idle conversations to NVMe ({d:.2} GiB written) in {d:.1} s{s}{s}", .{ r.parked, r.idle, @as(f64, @floatFromInt(r.bytes)) / (1 << 30), @as(f64, @floatFromInt(r.ns)) / 1e9, if (r.cut != null) "; cut by " else "", r.cut orelse "" });
+}
 
 /// The engine as served, with each finished reply's prompt and reply ids appended to TF_DSV41_TRACE_TOKENS (when set).
 pub const Recorder = struct {

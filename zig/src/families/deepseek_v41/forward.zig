@@ -511,6 +511,8 @@ pub const Forward = struct {
         reset: *const fn (ptr: *anyopaque) anyerror!void,
         /// a request's pool admission (op_sess_admit's message): the leader's spills evicted, its pages reserved
         admit: ?*const fn (ptr: *anyopaque, msg: []const i64) anyerror!void = null,
+        /// a planned stop's park of an idle entry (op_sess_park); null: the stop's parks are done
+        park: ?*const fn (ptr: *anyopaque, id: ?u32) anyerror!void = null,
     };
 
     pub const op_calib_mark = fwd_follow.op_calib_mark;
@@ -524,6 +526,7 @@ pub const Forward = struct {
     pub const sendRewind = fwd_follow.sendRewind;
     pub const sendSess = fwd_follow.sendSess;
     pub const sendSessAdmit = fwd_follow.sendSessAdmit;
+    pub const sendSessPark = fwd_follow.sendSessPark;
 
     /// The drafter's operations a follower runs (dspark_gpu.zig): its collectives pair up with the leader's.
     pub const Drafter = struct {

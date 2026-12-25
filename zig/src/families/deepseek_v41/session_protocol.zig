@@ -2,8 +2,8 @@
 const std = @import("std");
 const tp = @import("tp");
 
-/// Reject older peers before either rank waits for the new image settings frame or v6 op_sess_admit key payload.
-pub const identity = [2]i64{ 0x4453563431534553, 6 };
+/// Reject older peers before either rank waits for the new image settings frame or v6 op_sess_admit key payload or v7 op_sess_park.
+pub const identity = [2]i64{ 0x4453563431534553, 7 };
 
 /// TF_DSV41_IMAGES / TF_DSV41_BIAS_VL as one boot frame ("DSV41IMG", bit 0 images, bit 1 the image bias): both decide
 /// the bias tensors a rank loads and the prefill programs both ranks enter, so a rank set otherwise must refuse to boot.

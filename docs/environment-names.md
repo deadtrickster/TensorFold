@@ -613,6 +613,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_SESSION_SLOTS_TIERS` | tool | logs |
 | `TF_DSV41_SESSION_SLOTS_TURNS` | tool | other |
 | `TF_DSV41_SESSION_STAGING_MIB` | tool, test | other |
+| `TF_DSV41_SESSION_STOP_GIB` | tool, test | other |
+| `TF_DSV41_SESSION_STOP_S` | tool, test | other |
 | `TF_DSV41_SHORT_JOIN` | tool, test | other |
 | `TF_DSV41_SLOTS` | tool, test | other |
 | `TF_DSV41_SLOT_DRAFTS` | tool, test | other |
