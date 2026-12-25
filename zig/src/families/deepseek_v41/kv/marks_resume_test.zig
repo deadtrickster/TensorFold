@@ -108,7 +108,7 @@ test "two sessions share a 14k system block: the second resumes at the block's m
         const h1: marks.Hints = .{ .starts = &.{ 1, 13904, 15004 }, .shared = &.{ 12956, 14492, 15004 } };
         const h2: marks.Hints = .{ .starts = &.{ 1, 13904, 15044 }, .shared = &.{ 12996, 14532, 15044 } };
         try t.expectEqual(@as(u64, 0), try r.request(p1, n - 1, h1, on));
-        if (on) try t.expectEqualSlices(u64, &.{ 13904, 14992, 17408 }, r.saved.items) else try t.expectEqualSlices(u64, &.{17408}, r.saved.items);
+        if (on) try t.expectEqualSlices(u64, &.{ 13904, 14992, 16384, 17408 }, r.saved.items) else try t.expectEqualSlices(u64, &.{17408}, r.saved.items);
         const at = try r.request(p2, n + 40 - 1, h2, on);
         // off: the stored path parts at 13,904, past no entry (`prompt_changed`), the whole block again
         try t.expectEqual(@as(u64, if (on) 13904 else 0), at);
