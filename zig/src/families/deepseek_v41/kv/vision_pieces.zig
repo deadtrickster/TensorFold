@@ -342,10 +342,11 @@ pub const Plan = struct {
         const all = marks.plan(n, at, limit, fin, h, r, &buf);
         for (all[0 .. all.len - @intFromBool(fin != null)]) |c0| {
             const c = p.back(c0, r.grid);
-            if (!p.keeps(c) or c < r.min or c < at + r.gap) continue;
-            if (fin) |f| if (c + r.gap > f) continue;
+            // marks.plan kept each at its own distance (`gap`, or `near` for the system block's): this is the floor
+            if (!p.keeps(c) or c < r.min or c < at + r.near) continue;
+            if (fin) |f| if (c + r.near > f) continue;
             const near = for (p.cuts[0..p.n_cuts]) |x| {
-                if (@max(x, c) - @min(x, c) < r.gap) break true;
+                if (@max(x, c) - @min(x, c) < r.near) break true;
             } else false;
             if (near) continue;
             p.cuts[p.n_cuts] = c;

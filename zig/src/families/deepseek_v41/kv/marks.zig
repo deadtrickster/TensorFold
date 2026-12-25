@@ -14,7 +14,8 @@
 //! 2. the end of the system block (`system_len`, the largest of the server's `shared_prefixes`);
 //! 3. the rewind point near the end: the later of the last message start and `end - tail` (prompts >= rewind_min).
 //! Each is floored to the 16-row grid and kept only with `gap` rows from `at`, from the final save, from the
-//! others, and at least `min` (ced.session_min).
+//! others, and at least `min` (ced.session_min). The system marks (1, 2) need only `near` rows: they serve the
+//! next conversation over the same block, whose first message parts right there, however short this one's is.
 
 const std = @import("std");
 
@@ -28,9 +29,11 @@ pub const Hints = struct {
 
 pub const Rules = struct {
     /// extra snapshots a request may take besides its final one
-    max: u32 = 2,
+    max: u32 = 3,
     /// the fewest rows between two kept states (a mark this close to another buys too little for its snapshot)
     gap: u64 = 512,
+    /// the same for the system marks: one grid step, as they serve the next chat, not this one
+    near: u64 = 16,
     /// the rewind point's distance back from the final save when no later message start serves
     tail: u64 = 1024,
     /// a rewind mark only for prompts at least this long (a shorter tail re-prefills in about a second)
@@ -69,11 +72,11 @@ pub fn plan(n: u64, at: u64, limit: u64, final: ?u64, h: Hints, r: Rules, out: *
         // Short user turns can put the end of a long system block too close
         // to the final save. Try the deepest earlier shared prefix supplied
         // by the server only after the usual marks, including rewind.
-        if (sys <= limit and sys / r.grid * r.grid > end -| r.gap) {
+        if (sys <= limit and sys / r.grid * r.grid > end -| r.near) {
             var earlier: u64 = 0;
             for (h.shared) |x| {
                 const cut = @as(u64, x) / r.grid * r.grid;
-                if (cut <= end -| r.gap) earlier = @max(earlier, cut);
+                if (cut <= end -| r.near) earlier = @max(earlier, cut);
             }
             if (earlier > 0) cand[3] = earlier;
         }
@@ -87,13 +90,14 @@ pub fn plan(n: u64, at: u64, limit: u64, final: ?u64, h: Hints, r: Rules, out: *
     }
     var marks: [4]u64 = undefined;
     var m: usize = 0;
-    for (cand) |c_| {
+    for (cand, 0..) |c_, i| {
         if (m >= r.max or m >= marks.len) break;
         const c0 = c_ orelse continue;
         const c = c0 / r.grid * r.grid;
-        if (c < r.min or c < at + r.gap or c > limit or c + r.gap > end) continue;
+        const gap = if (i == 2) r.gap else r.near;
+        if (c < r.min or c < at + gap or c > limit or c + gap > end) continue;
         const near = for (marks[0..m]) |x| {
-            if (absDiff(x, c) < r.gap) break true;
+            if (absDiff(x, c) < gap) break true;
         } else false;
         if (near) continue;
         marks[m] = c;
@@ -130,12 +134,13 @@ test "a new OpenCode session: the second system message's start and a rewind poi
     // [BOS SYSTEM effort][system 1 + tools: 13,904][SYSTEM system 2: 492][USER ...] 17,415 rows
     const h: Hints = .{ .starts = &.{ 1, 13904, 14396, 17413 }, .shared = &.{ 12348, 13884, 14396 } };
     const cuts = plan(17415, 0, 17414, 17408, h, .{}, &buf);
-    // 13,904: the block every project shares; system_len (14,384 on the grid) is closer than `gap` to it, so the
-    // second mark is the rewind point end - tail
-    try t.expectEqualSlices(u64, &.{ 13904, 16384, 17408 }, cuts);
-    // a longer second system message: both system marks, the cap leaves the rewind out
+    // 13,904: the block every project shares; 14,384: system_len on the grid, `near` past it; the rewind point
+    try t.expectEqualSlices(u64, &.{ 13904, 14384, 16384, 17408 }, cuts);
+    // a longer second system message: both system marks and the rewind
     const long: Hints = .{ .starts = &.{ 1, 13904, 16000, 19413 }, .shared = &.{ 13952, 15488, 16000 } };
-    try t.expectEqualSlices(u64, &.{ 13904, 16000, 19408 }, plan(19415, 0, 19414, 19408, long, .{}, &buf));
+    try t.expectEqualSlices(u64, &.{ 13904, 16000, 18384, 19408 }, plan(19415, 0, 19414, 19408, long, .{}, &buf));
+    // max = 2: the system marks first
+    try t.expectEqualSlices(u64, &.{ 13904, 14384, 17408 }, plan(17415, 0, 17414, 17408, h, .{ .max = 2 }, &buf));
 }
 
 test "a later turn: the system marks are behind the resume, the rewind at the last message start" {
@@ -163,34 +168,54 @@ test "marks stay inside the snapshotable part, past the resume, apart from each 
     const h: Hints = .{ .starts = &.{ 1, 5000, 9000 }, .shared = &.{9000} };
     // a text-only fallback before an image at 7,000: limit 7,000, final 6,992; system_len 9,000 is past it
     try t.expectEqualSlices(u64, &.{ 4992, 5968, 6992 }, plan(20000, 0, 7000, 6992, h, .{}, &buf));
-    // resumed at 4,800: 5,000 is closer than `gap`
-    try t.expectEqualSlices(u64, &.{ 8992, 18960, 19984 }, plan(20000, 4800, 19999, 19984, h, .{}, &buf));
-    // two candidates closer than `gap`: the first kept
+    // resumed at 4,800: 5,000 is `near` past it, a system mark; closer than `near` it goes
+    try t.expectEqualSlices(u64, &.{ 4992, 8992, 18960, 19984 }, plan(20000, 4800, 19999, 19984, h, .{}, &buf));
+    try t.expectEqualSlices(u64, &.{ 8992, 18960, 19984 }, plan(20000, 4980, 19999, 19984, h, .{}, &buf));
+    // two system candidates closer than `gap` but `near` apart: both kept
     const close: Hints = .{ .starts = &.{ 1, 14000 }, .shared = &.{14200} };
     const cuts = plan(30000, 0, 29999, 29984, close, .{}, &buf);
-    try t.expectEqualSlices(u64, &.{ 14000, 28960, 29984 }, cuts);
+    try t.expectEqualSlices(u64, &.{ 14000, 14192, 28960, 29984 }, cuts);
+    // on the same grid point: one kept
+    try t.expectEqualSlices(u64, &.{ 14000, 28960, 29984 }, plan(30000, 0, 29999, 29984, .{ .starts = &.{ 1, 14000 }, .shared = &.{14010} }, .{}, &buf));
     // never below session_min, never at or past the final save
     try t.expectEqualSlices(u64, &.{3984}, plan(4000, 0, 3999, 3984, .{ .starts = &.{ 1, 40, 3990 }, .shared = &.{40} }, .{}, &buf));
 }
 
-test "short turns keep a shared system prefix before the final save" {
+test "short turns keep the system block's end before the final save" {
     var buf: [max_cuts]u64 = undefined;
     // 3,260 system rows plus a short variable user turn. The server
     // supplies system_len - 2048, system_len - 512, system_len.
     const block: Hints = .{ .shared = &.{ 1212, 2748, 3260 } };
-    try t.expectEqualSlices(u64, &.{ 2736, 3408 }, plan(3421, 0, 3420, 3408, block, .{}, &buf));
-    try t.expectEqualSlices(u64, &.{ 2736, 3456 }, plan(3465, 0, 3464, 3456, block, .{}, &buf));
-    // Keep the full system mark when it fits, including exact gap equality.
+    try t.expectEqualSlices(u64, &.{ 3248, 3408 }, plan(3421, 0, 3420, 3408, block, .{}, &buf));
+    try t.expectEqualSlices(u64, &.{ 3248, 3456 }, plan(3465, 0, 3464, 3456, block, .{}, &buf));
     try t.expectEqualSlices(u64, &.{ 3248, 3760 }, plan(3762, 0, 3761, 3760, block, .{}, &buf));
-    // The former mark is not a new save when we already resumed there.
-    try t.expectEqualSlices(u64, &.{3408}, plan(3421, 2736, 3420, 3408, block, .{}, &buf));
+    // `near` before the final save; on it, the deepest earlier shared prefix
+    try t.expectEqualSlices(u64, &.{ 3248, 3264 }, plan(3270, 0, 3269, 3264, block, .{}, &buf));
+    try t.expectEqualSlices(u64, &.{ 2736, 3248 }, plan(3262, 0, 3261, 3248, block, .{}, &buf));
+    // the final save is the block's end: nothing more
+    try t.expectEqualSlices(u64, &.{3248}, plan(3255, 0, 3254, 3248, block, .{}, &buf));
+    // resumed at the former fallback: the block's end is still a new save
+    try t.expectEqualSlices(u64, &.{ 3248, 3408 }, plan(3421, 2736, 3420, 3408, block, .{}, &buf));
+    try t.expectEqualSlices(u64, &.{3408}, plan(3421, 3248, 3420, 3408, block, .{}, &buf));
     try t.expectEqualSlices(u64, &.{3408}, plan(3421, 0, 3420, 3408, block, .{ .max = 0 }, &buf));
     // Respect an earlier image boundary and never invent a shared cut.
     try t.expectEqualSlices(u64, &.{3200}, plan(3421, 0, 3200, 3200, block, .{}, &buf));
-    try t.expectEqualSlices(u64, &.{3408}, plan(3421, 0, 3420, 3408, .{ .shared = &.{3260} }, .{}, &buf));
+    try t.expectEqualSlices(u64, &.{ 3248, 3408 }, plan(3421, 0, 3420, 3408, .{ .shared = &.{3260} }, .{}, &buf));
+    try t.expectEqualSlices(u64, &.{3248}, plan(3255, 0, 3254, 3248, .{ .shared = &.{3260} }, .{}, &buf));
     const unordered: Hints = .{ .shared = &.{ 3260, 2748, 1212 } };
-    try t.expectEqualSlices(u64, &.{ 2736, 3408 }, plan(3421, 0, 3420, 3408, unordered, .{}, &buf));
-    // The default rewind mark must win a conflict with the fallback.
+    try t.expectEqualSlices(u64, &.{ 3248, 3408 }, plan(3421, 0, 3420, 3408, unordered, .{}, &buf));
+    // The system block's end and the rewind mark both fit.
     const long: Hints = .{ .shared = &.{ 1680, 3216, 3728 } };
-    try t.expectEqualSlices(u64, &.{ 3072, 4096 }, plan(4097, 0, 4096, 4096, long, .{}, &buf));
+    try t.expectEqualSlices(u64, &.{ 3072, 3728, 4096 }, plan(4097, 0, 4096, 4096, long, .{}, &buf));
+}
+
+test "a letibot first turn: the late block's start and the system block's end, each new chat resumes there" {
+    var buf: [max_cuts]u64 = undefined;
+    // [system + 66 tools: 29,440][SYSTEM late block: 157][USER short first message] 29,602 rows
+    const h: Hints = .{ .starts = &.{ 1, 29440, 29597, 29600 }, .shared = &.{ 27549, 29085, 29597 } };
+    try t.expectEqualSlices(u64, &.{ 28576, 29440, 29584, 29600 }, plan(29602, 0, 29601, 29600, h, .{}, &buf));
+    // the next chat of the session resumed at 29,584: nothing to mark, the final save alone
+    try t.expectEqualSlices(u64, &.{29600}, plan(29603, 29584, 29602, 29600, h, .{}, &buf));
+    // another session (its late block parts at once) resumed at 29,440: the block's end again
+    try t.expectEqualSlices(u64, &.{ 29584, 29728 }, plan(29740, 29440, 29739, 29728, h, .{}, &buf));
 }

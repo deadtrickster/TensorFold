@@ -462,7 +462,7 @@ pub const Model = struct {
         // TF_DSV41_SESSION_MARKS=1: extra prompt snapshots at the system block's cuts and a rewind point (0090)
         m.gt.session_marks = try @import("target.zig").GpuTarget.sessionMarksEnv();
         if (m.gt.session_marks and m.sessions != null and !quiet and m.f.comm.rank() == 0)
-            std.log.scoped(.dsv41).info("sessions: marks on (up to 2 more snapshots a prompt: system block, rewind point)", .{});
+            std.log.scoped(.dsv41).info("sessions: marks on (up to 3 more snapshots a prompt: system block, rewind point)", .{});
         // TF_DSV41_SESSION_REWIND=1: a changed prompt resumes where it parts from a longer entry of its chat
         if (m.sessions) |ss| if (so.rewind) {
             ss.rewind = pf.state(&m.f).mode == .replay;
