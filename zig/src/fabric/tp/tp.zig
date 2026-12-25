@@ -91,6 +91,7 @@ pub const Session = struct {
         errdefer s.plan.close();
         s.plan.spin_ns = cfg.plan_spin_ns;
         s.plan.pin = cfg.plan_pin;
+        s.plan.alone = cfg.plan_pin_alone;
         s.plan.avoid = cfg.roce_cpu;
         if (cfg.failfast) {
             s.fate = Fate.init(cfg, b.release());

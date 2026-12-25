@@ -90,6 +90,8 @@ pub const Config = struct {
     /// TF_TP_PLAN_LINK=rdma: the follower polls the plan socket this long before blocking (TF_TP_PLAN_SPIN_US).
     plan_spin_ns: u64 = 0,
     plan_pin: ?PlanPin = null,
+    /// TF_TP_PLAN_PIN_ALONE=0: threads spawned after the plan thread's pin keep its CPU (the old behaviour).
+    plan_pin_alone: bool = true,
     /// TF_TP_PLAN_DRAW=1: a follower opens the plan link again until its packets arrive on a CPU that spins (plan_draw.zig).
     plan_draw: bool = false,
     /// The keyed graph cache settings a family builds with, set before `Session.open` (null: the family has none).
@@ -199,6 +201,14 @@ pub const Config = struct {
             } else if (!std.mem.eql(u8, v, "-1") and !std.mem.eql(u8, v, "off")) {
                 c.plan_pin = .{ .cpu = try int(u32, get, "TF_TP_PLAN_PIN", 0, 0, 4095) };
             }
+        }
+        if (get("TF_TP_PLAN_PIN_ALONE")) |raw| {
+            const v = std.mem.trim(u8, raw, " ");
+            if (!std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "1")) {
+                log.warn("TF_TP_PLAN_PIN_ALONE={s}: expected 0 or 1", .{raw});
+                return error.BadSetting;
+            }
+            c.plan_pin_alone = v[0] == '1';
         }
         if (get("TF_TP_PLAN_DRAW")) |raw| {
             const v = std.mem.trim(u8, raw, " ");
