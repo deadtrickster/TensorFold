@@ -273,6 +273,8 @@ pub fn moe(e: *E, L: u32) !void {
         .{ .i = Et },
     });
     if (group_rot) try e.appendLast(&.{ uids, ucount, members });
+    // TF_DSV41_EXPERT_TAP=1 (debug): the layer's distinct experts into s.ex.tap[L], read after each window (batch.zig)
+    if (backbone and expertTap()) try e.glue("expert_tap", &.{ ucount, try e.buf("s.ex.tap", .{}, .i32, &.{64}), .{ .i = L } });
     const r = e.w.experts.get(L) orelse return error.NoWidth;
     const gu = try block.k2Range(r[0][0], r[0][1]);
     const dn = try block.k2Range(r[1][0], r[1][1]);
@@ -424,4 +426,9 @@ pub fn finish(e: *E) !void {
         // the EXL3 kit rounds logits to bf16; the release keeps the reference's FP32 logits (D§5.5)
         if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{logits});
     }
+}
+
+/// TF_DSV41_EXPERT_TAP: emit the distinct-expert tap (debug; off by default, the programs are unchanged when off).
+pub fn expertTap() bool {
+    return @import("sys").environment.read(bool, "TF_DSV41_EXPERT_TAP", false) catch false;
 }
