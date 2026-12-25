@@ -57,7 +57,7 @@ fn countTokens(srv: *Server, cx: *Cx, chat: Value, client_thinking: bool) errors
     const rendered = try openai.copiedFields(cx, chat);
     if (chat.get("chat_template_kwargs")) |k| if (k.get("hidden_tools")) |h| if (h == .array) try rendered.put(cx.a, "hidden_tools", h);
     cx.template_fields = .{ .object = rendered };
-    const tools = try tool_specs.active(cx, chat.get("tools"), chat.get("tool_choice"));
+    const tools = try tool_specs.rendered(cx, chat.get("tools"), chat.get("tool_choice"));
     const normalized = try messages_mod.normalizeWith(cx, chat.get("messages"), "system", srv.needs_user_after_tool, srv.media());
     const msgs = try @import("deferred_tools.zig").resolve(cx, normalized, chat.get("tools"), srv.text.deferred_native);
     const explicit_off = client_thinking and !(thinking.enable orelse true);
@@ -94,7 +94,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     reply.init() catch return;
     var wire: Wire = .{ .reply = &reply };
     const format_name = translate_mod.formatName(prepared[1]);
-    openai.runNamed(srv, a, wire.out(), .{ .conn = conn }, true, prepared[0], format_name, translate_mod.thinkingSent(prepared[1]), false);
+    openai.runNamed(srv, a, wire.out(), .{ .conn = conn }, true, prepared[0], format_name, translate_mod.thinkingSent(prepared[1]), false, false);
     if (wire.opened or wire.status == null or conn.broken) return;
     const payload = wire.payload;
     if (wire.status.? != 200) {

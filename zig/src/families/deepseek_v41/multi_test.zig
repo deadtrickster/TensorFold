@@ -93,6 +93,113 @@ fn layersOf(cfg: *const Config, l: *Layers) !void {
     l.dec = l.all[d..];
 }
 
+test "DeepSeek strict env: native prefill masks both images and routes the separator as text on each rank" {
+    const env = @import("sys").env;
+    const images = @import("image_opts.zig");
+    const pf = @import("forward_prefill.zig");
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_IMAGES", "native", 1));
+    defer _ = env.unsetenv("TF_DSV41_IMAGES");
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_BIAS_VL", "1", 1));
+    defer _ = env.unsetenv("TF_DSV41_BIAS_VL");
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_BRANCHES", "0", 1));
+    defer _ = env.unsetenv("TF_DSV41_BRANCHES");
+    _ = env.unsetenv("TF_DSV41_LAYER_HASH");
+    // BRANCHES=0 above: an exported two-stream knob would refuse the forward's options (BadKnob), not test the fix
+    _ = env.unsetenv("TF_DSV41_PF_TBO");
+    _ = env.unsetenv("TF_DSV41_PF_OVERLAP");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(a);
+    // Two 13x13 grids including their delimiters, one separator token and text on either side.
+    var ids: [393]u32 = @splat(7);
+    for (0..184) |i| {
+        ids[2 + i] = images.VBASE + @as(u32, @intCast(i));
+        ids[187 + i] = images.VBASE + 184 + @as(u32, @intCast(i));
+    }
+    for ([_]u32{ 0, 1 }) |rank| {
+        var base = options();
+        base.rank = rank;
+        var f = @import("forward.zig").Forward.init(a, &cfg, &w, base, undefined, undefined);
+        var state: pf.State = .{};
+        f.prefill_state = &state;
+        try @import("serve_knobs_apply.zig").apply(&f, a, testing.io, rank);
+        const seg = images.segmentOptions(&f, &ids);
+        try testing.expect(seg.image_keep);
+        try testing.expectEqual(@as(i64, 368), seg.image_rows);
+        try testing.expectEqual(f.opts, images.segmentOptions(&f, &.{ 7, 8, 9 }));
+        var plan: buffers.Plan = .{ .a = a };
+        try pf.planPrograms(&f, &plan, 512, &.{ 0, 1 });
+        try testing.expect(plan.sizes.contains("w.engram.keep") and plan.sizes.contains("w.mpos64"));
+        try testing.expect(plan.weights.contains("L1.moe.bias_vl"));
+        const cs = try bp.emitPrefill(a, &cfg, &w, seg, &.{1}, ids.len, 0, false);
+        var routes: usize = 0;
+        var masked = false;
+        for (cs) |c| {
+            if (std.mem.eql(u8, c.name, "_fuse_dec")) masked = named(c, "HAS_KEEP").?.b;
+            if (std.mem.eql(u8, c.name, "tf_dsv41_glue_v1.engram_fuse_dec")) masked = (c.args[5].arg == .t) and c.args[11].arg.b;
+            if (!std.mem.eql(u8, c.name, "tf_dsv41_router_gemv_v2.route")) continue;
+            try testing.expectEqualStrings(if (routes == 0) "L1.moe.bias_vl" else "L1.moe.bias", c.args[2].arg.t.role.weight);
+            try testing.expectEqual(@as(i64, if (routes == 0) 368 else 25), c.args[0].arg.t.shape[0]);
+            routes += 1;
+        }
+        try testing.expect(masked and routes == 2);
+    }
+}
+
+test "TF_DSV41_CUDA_FUSE_DEC switches Engram epilogue between native CUDA and Triton _fuse_dec" {
+    const env = @import("sys").env;
+    const pf = @import("forward_prefill.zig");
+    _ = env.unsetenv("TF_DSV41_CUDA_FUSE_DEC");
+    defer _ = env.unsetenv("TF_DSV41_CUDA_FUSE_DEC");
+    _ = env.unsetenv("TF_DSV41_LAYER_HASH");
+    _ = env.unsetenv("TF_DSV41_PF_TBO");
+    _ = env.unsetenv("TF_DSV41_PF_OVERLAP");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(a);
+    for ([_]struct { ?[*:0]const u8, bool }{ .{ null, true }, .{ "0", false }, .{ "1", true } }) |case| {
+        if (case[0]) |val| {
+            try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_CUDA_FUSE_DEC", val, 1));
+        } else {
+            _ = env.unsetenv("TF_DSV41_CUDA_FUSE_DEC");
+        }
+        var f = @import("forward.zig").Forward.init(a, &cfg, &w, options(), undefined, undefined);
+        var state: pf.State = .{};
+        f.prefill_state = &state;
+        try @import("serve_knobs_apply.zig").apply(&f, a, testing.io, 0);
+        try testing.expectEqual(case[1], f.opts.cuda_fuse_dec);
+        const want = if (case[1]) "tf_dsv41_glue_v1.engram_fuse_dec" else "_fuse_dec";
+        const other = if (case[1]) "_fuse_dec" else "tf_dsv41_glue_v1.engram_fuse_dec";
+        for ([_][]const calls.Call{
+            try block.emit(a, &cfg, &w, f.opts, &.{1}, 3, 16, false),
+            try bp.emitPrefill(a, &cfg, &w, f.opts, &.{1}, 64, 0, false),
+        }) |cs| {
+            var seen: usize = 0;
+            for (cs) |c| {
+                try testing.expect(!std.mem.eql(u8, c.name, other));
+                if (std.mem.eql(u8, c.name, want)) seen += 1;
+            }
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
+    }
+}
+
+test "TF_DSV41_ENGRAM_WKV_FP8 defaults to off (opt-in) and honors 0/1" {
+    const env = @import("sys").env;
+    const sk = @import("serve_knobs.zig");
+    _ = env.unsetenv("TF_DSV41_ENGRAM_WKV_FP8");
+    defer _ = env.unsetenv("TF_DSV41_ENGRAM_WKV_FP8");
+    try testing.expectEqual(false, try sk.engramWkvFp8(&sk.env));
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_ENGRAM_WKV_FP8", "0", 1));
+    try testing.expectEqual(false, try sk.engramWkvFp8(&sk.env));
+    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_ENGRAM_WKV_FP8", "1", 1));
+    try testing.expectEqual(true, try sk.engramWkvFp8(&sk.env));
+}
+
 test "a one-segment run is the one-segment program (full mode without the head, and CED's encoder pass)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -255,6 +362,90 @@ test "every role a run reads is in the buffer plan, at its run's rows (forward_p
             }
         }
     }
+}
+
+test "TF_DSV41_MHC_PF_SPLIT: a rewind and a segment too short to split are in the buffer plan without the runs' programs" {
+    // with a split pool emitMulti refuses and planRuns adds nothing: the whole exchanges' buffers come from planUnsplit
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    var w = try widths(a);
+    var l: Layers = undefined;
+    try layersOf(&cfg, &l);
+    const rows: i64 = 2048;
+    for ([_]bool{ false, true }) |fused| {
+        var o = options();
+        o.world = 2;
+        o.mhc_pf_split = true;
+        o.mhc_pf_fused = fused;
+        var plan: buffers.Plan = .{ .a = a };
+        try plan.add(try bp.emitReplay(a, &cfg, &w, o, l.enc, rows, 0, .encoder));
+        const split_alone = plan.sizes.get("L.recv.moe") orelse 0;
+        for ((try bp.planUnsplit(a, &cfg, &w, o, l.enc, rows)).items) |cs| try plan.add(cs);
+        try testing.expect(split_alone < 2 * rows * cfg.hidden * 2); // the split segment does not name it at full rows
+        for ([_]struct { bp.Part, i64 }{ .{ .rewind, 2048 }, .{ .rewind, 624 }, .{ .rewind, 511 }, .{ .encoder, 511 }, .{ .encoder, 512 }, .{ .encoder, 255 }, .{ .encoder, 256 } }) |x| {
+            var need: buffers.Plan = .{ .a = a };
+            try need.add(try bp.emitReplay(a, &cfg, &w, o, l.enc, x[1], 0, x[0]));
+            for (need.sizes.keys(), need.sizes.values()) |role, bytes| {
+                errdefer std.debug.print("{t} of {d} rows: {s} needs {d} bytes, the plan holds {d}\n", .{ x[0], x[1], role, bytes, plan.sizes.get(role) orelse 0 });
+                try testing.expect((plan.sizes.get(role) orelse 0) >= bytes);
+            }
+        }
+    }
+}
+
+test "a buffer plan made for pictures holds every role a text segment and a segment with pictures read, TF_DSV41_ROUTER_OWN on or off" {
+    // regression (arm RH, 2026-12-24): the live server plans with pictures on (image_rows -1), where no row is routed on its own
+    // rank, so "L.mhc.routes" was in no planned program and the first text prompt read alone failed with Unbound
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const image_opts = @import("image_opts.zig");
+    const cfg: Config = .{};
+    var w = try widths(a);
+    var l: Layers = undefined;
+    try layersOf(&cfg, &l);
+    const rows: i64 = 2048;
+    const dense: @import("knob_types.zig").PfDense = .{};
+    for ([_]bool{ false, true }) |own| for ([_]bool{ false, true }) |others| for ([_]bool{ false, true }) |images| for ([_]u32{ 0, 1 }) |rank| {
+        var o = options();
+        o.world = 2;
+        o.rank = rank;
+        o.gm_v2 = .one;
+        o.r1 = true;
+        o.non_bos_guard = true;
+        o.mhc_pf_split = true;
+        o.mhc_pf_fused = true;
+        o.pf_attn_own = true;
+        o.pf_router_own = own;
+        if (others) { // round three's other reading switches
+            o.pfd = &dense;
+            o.pfd_join = true;
+            o.attn_pf_cuda = true;
+            o.attn_pf_x8 = true;
+            o.pf_moe_bf16_y = true;
+            o.gm_gu2 = true;
+            o.gm_fp8_wide = 4096;
+        }
+        // as forward_prefill.planReplay
+        const po = image_opts.planWith(o, images, true);
+        var plan: buffers.Plan = .{ .a = a };
+        try plan.add(try bp.emitReplay(a, &cfg, &w, po, l.enc, rows, 0, .encoder));
+        for ((try bp.planUnsplit(a, &cfg, &w, po, l.enc, rows)).items) |cs| try plan.add(cs);
+        for ([_]i64{ 2048, 2047, 1632, 1151, 513, 512, 511, 255 }) |n| for ([_]i64{ 0, 1, 200 }) |pictures| {
+            if (pictures != 0 and !images) continue;
+            var so = o;
+            so.image_rows = pictures;
+            so.image_keep = pictures != 0;
+            var need: buffers.Plan = .{ .a = a };
+            try need.add(try bp.emitReplay(a, &cfg, &w, so, l.enc, n, 0, .encoder));
+            for (need.sizes.keys(), need.sizes.values()) |role, bytes| {
+                errdefer std.debug.print("own {} others {} plan for pictures {} rank {d}, {d} rows with {d} of pictures: {s} needs {d} bytes, the plan holds {d}\n", .{ own, others, images, rank, n, pictures, role, bytes, plan.sizes.get(role) orelse 0 });
+                try testing.expect((plan.sizes.get(role) orelse 0) >= bytes);
+            }
+        };
+    };
 }
 
 /// The first Triton tensor argument in `cs` not 16-byte aligned from its role's base, or null (Triton specializes).

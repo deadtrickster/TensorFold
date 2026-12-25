@@ -26,6 +26,7 @@ pub const Supervisor = struct {
     healthy: *const fn (*anyopaque) bool,
     fail: *const fn (*anyopaque, anyerror) void,
     progress: ?*@import("round_progress.zig").Progress = null,
+    session: ?*const @import("tp").Session = null,
     stall_ns: u64 = 0,
     /// The stop flag the poll reads (tests pass their own).
     signal: *const std.atomic.Value(bool) = &stop_signal,
@@ -58,6 +59,10 @@ pub const Supervisor = struct {
         const code = s.pending.load(.acquire);
         if (code != 0) return @errorFromInt(code);
         if (s.signal.load(.acquire)) return error.StopRequested;
+        // Read only host-side atomic flags. A blocked CUDA stream cannot run comm.check().
+        if (s.session) |session| {
+            if (session.roce) |r| if (r.failed()) return error.RoceTransportFailed;
+        }
         if (!s.healthy(s.ctx)) return error.CudaContextLost;
         const progress = s.progress orelse return null;
         const phase = progress.stalled(s.stall_ns) orelse return null;

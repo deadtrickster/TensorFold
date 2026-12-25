@@ -1,5 +1,6 @@
 //! The served engine knobs the Zig engine reads under their shared names; every rank reads the same environment.
 const std = @import("std");
+const dk = @import("dsv41_kernels");
 const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
 
 const Config = @import("config.zig").Config;
@@ -58,6 +59,41 @@ pub fn prefillRows(get: Get) !?u32 {
     return if (big) pf4k_rows else rows;
 }
 
+/// TF_DSV41_ATTN_PF_CUDA (0 / 1, default 0): a prompt's attention core on attn_pf.cuh, the bytes of Triton's `_fused`.
+pub fn attnPfCuda(get: Get) !bool {
+    return dk.attn_pf.knob(get(dk.attn_pf.name));
+}
+
+/// TF_DSV41_ATTN_PF_X8 (0 / 1, default 0): that core's output rotated and in 8 bits in the same block, wo_a's four rotations saved.
+pub fn attnPfX8(get: Get) !bool {
+    return dk.attn_pf.x8.knob(get(dk.attn_pf.x8.name));
+}
+
+/// TF_DSV41_ATTN_WRITE (0 / 1, default 0): a written round's attention with chosen keys on attn_wr.cuh, attn_split.cuh's bytes.
+pub fn attnWrite(get: Get) !bool {
+    return dk.attn_wr.knob(get(dk.attn_wr.name));
+}
+
+/// TF_DSV41_ATTN_WRITE_FEW (0 / 1, default 0): the same for 1 to 4 rows on attn_wh.cuh.
+pub fn attnWriteFew(get: Get) !bool {
+    return dk.attn_wr.few.knob(get(dk.attn_wr.few.name));
+}
+
+/// TF_DSV41_ATTN_RMS2_CUDA (0 / 1, default 0): a prompt's two attention norms on attn_rms2.cuh, the bytes of `_rms2`.
+pub fn attnRms2Cuda(get: Get) !bool {
+    return dk.attn_rms2.knob(get(dk.attn_rms2.name));
+}
+
+/// TF_DSV41_PF_DENSE_PLAIN (0 / 1 / 2, default 0): a prompt's dense products on plain 8-bit copies of the weights (pfplain.zig).
+pub fn pfDensePlain(get: Get) !dk.pfplain.Setting {
+    return dk.pfplain.knob(get(dk.pfplain.name));
+}
+
+/// TF_DSV41_PF_DENSE_JOIN (0 / 1, default 0): a prompt's dense projections with joined rotations and larger tiles, the same bytes.
+pub fn pfDenseJoin(get: Get) !bool {
+    return dk.pfd_join.knob(get(dk.pfd_join.name));
+}
+
 /// TF_DSV41_PF_OVERLAP (unset / 0 / 1: off): a prefill segment's two exchanges a layer in this many row pieces (2-8).
 pub fn pfOverlap(get: Get) !i64 {
     const v = try @import("sys").environment.value(i64, "TF_DSV41_PF_OVERLAP", get("TF_DSV41_PF_OVERLAP"), 0);
@@ -69,9 +105,29 @@ pub fn mhcSiteRows(get: Get) !i64 {
     return @import("sys").environment.value(i64, "TF_DSV41_MHC_SITE_ROWS", get("TF_DSV41_MHC_SITE_ROWS"), 0);
 }
 
+/// TF_DSV41_MHC_PF_FUSED (0 / 1, default 0): fuse prefill mHC site + finish and run CUDA post-only.
+pub fn mhcPfFused(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FUSED", get("TF_DSV41_MHC_PF_FUSED"), false);
+}
+
+/// TF_DSV41_MHC_PF_SPLIT (0 / 1, default 0): row-shard TP=2 prefill mHC state (mhc_split.zig).
+pub const mhcPfSplit = @import("mhc_split.zig").enabled;
+
+/// TF_DSV41_PF_ATTN_OWN (0 / 1, default 0): with the split, attention projects its input for this rank's rows (block_prefill_attn.ownCut).
+pub const pfAttnOwn = @import("mhc_split.zig").attnOwn;
+
+/// TF_DSV41_ROUTER_OWN (0 / 1, default 0): with the split, a rank routes its own rows and the picks travel (block_prefill_moe.routeOwn).
+pub const pfRouterOwn = @import("mhc_split.zig").routerOwn;
+pub const shortJoin = @import("short_join.zig").setting;
+
 /// TF_DSV41_GM_GU2 (0 / 1, with TF_DSV41_GM_V2=1): a 4,096-row segment's routed gate / up at x3gm's 128-member tile.
 pub fn gmGu2(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_GM_GU2", get("TF_DSV41_GM_GU2"), false);
+}
+
+/// TF_DSV41_GM_FP8_WIDE (unset / 0 off, else 1,024-16,384 rows): the 8-bit experts at 128 members a pass from this many rows on.
+pub fn gmFp8Wide(get: Get) !i64 {
+    return @import("sys").environment.value(i64, "TF_DSV41_GM_FP8_WIDE", get("TF_DSV41_GM_FP8_WIDE"), 0);
 }
 
 /// TF_DSV41_PF_OVERLAP_SITE (0 / 1, with PF_OVERLAP >= 2): every exchange piece forked, the next site in pieces.
@@ -90,6 +146,21 @@ pub fn pfTboGmSms(get: Get) !u32 {
     return @import("sys").environment.value(u32, "TF_DSV41_PF_TBO_GM_SMS", get("TF_DSV41_PF_TBO_GM_SMS"), tbo_gm_sms);
 }
 
+/// TF_DSV41_PF_GROUP (unset / 0 off, 2 to 8): prefill segments whose routed experts run once a layer for all of them.
+pub fn pfGroup(get: Get) !u32 {
+    return @import("sys").environment.value(u32, "TF_DSV41_PF_GROUP", get("TF_DSV41_PF_GROUP"), 0);
+}
+
+/// TF_DSV41_PF_GROUP_SIDE (under TF_DSV41_PF_GROUP): the group's exchanges on the side stream (block.Options.pf_group_side).
+pub fn pfGroupSide(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_PF_GROUP_SIDE", get("TF_DSV41_PF_GROUP_SIDE"), false);
+}
+
+/// TF_DSV41_PF_GROUP_SIDE_ENGRAM (under TF_DSV41_PF_GROUP_SIDE): the Engram layers' exchanges too (block.Options.pf_group_side_engram).
+pub fn pfGroupSideEngram(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_PF_GROUP_SIDE_ENGRAM", get("TF_DSV41_PF_GROUP_SIDE_ENGRAM"), false);
+}
+
 /// TF_DSV41_STREAM_RB (unset / 0 off, 1, 2 or 4): the stream top-k's twin: 1 `_stream_pf`, 2 / 4 `_stream_rb<N>`.
 pub fn streamRb(get: Get) !i64 {
     return @import("sys").environment.value(i64, "TF_DSV41_STREAM_RB", get("TF_DSV41_STREAM_RB"), 0);
@@ -100,9 +171,34 @@ pub fn indexBound(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
 }
 
+/// TF_DSV41_LAYER_HASH_UPPER (0 / 1, default 0; every rank alike): TF_DSV41_LAYER_HASH without a prompt's encoder passes.
+pub fn layerHashUpper(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_LAYER_HASH_UPPER", get("TF_DSV41_LAYER_HASH_UPPER"), false);
+}
+
+/// TF_DSV41_INDEX_TP_SHARD (0 by default; every rank alike): the streamed index selection of a prompt shared by the ranks.
+pub fn indexTpShard(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_INDEX_TP_SHARD", get("TF_DSV41_INDEX_TP_SHARD"), false);
+}
+
+/// TF_DSV41_SHORT_IDX_SKIP (1 by default): skip decode indexer scoring/top-k when end <= ratio * index_topk.
+pub fn shortIdxSkip(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_SHORT_IDX_SKIP", get("TF_DSV41_SHORT_IDX_SKIP"), true);
+}
+
 /// TF_DSV41_PREFETCH_AHEAD (0 by default): the next prompt segment's Engram reads before this one runs.
 pub fn prefetchAhead(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_PREFETCH_AHEAD", get("TF_DSV41_PREFETCH_AHEAD"), false);
+}
+
+/// TF_DSV41_PREFETCH_LATE (0 by default): TF_DSV41_PREFETCH_AHEAD's reads asked for behind the running segment's launches.
+pub fn prefetchLate(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_PREFETCH_LATE", get("TF_DSV41_PREFETCH_LATE"), false);
+}
+
+/// TF_DSV41_LAYER_TURNS (0 by default): ms of a prompt piece after which the writing streams get their rounds, between layers.
+pub fn layerTurns(get: Get) !u32 {
+    return @import("sys").environment.value(u32, "TF_DSV41_LAYER_TURNS", get("TF_DSV41_LAYER_TURNS"), 0);
 }
 
 /// TF_DSV41_KV_NORM_STORE=1: KV-only RMS + SWA RoPE/FP8 store, default off.
@@ -123,6 +219,31 @@ pub fn routerGroupRot(get: Get) !bool {
 /// TF_DSV41_X3LD_EPI (unset / 0 off, 1 on, else refused): the decode MoE's expert epilogues in x3ld's tail.
 pub fn x3ldEpi(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_X3LD_EPI", get("TF_DSV41_X3LD_EPI"), false);
+}
+
+/// TF_DSV41_CUDA_FUSE_DEC (0 off, unset / 1 on): native sm_121 CUDA Engram _fuse_dec epilogue.
+pub fn cudaFuseDec(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_CUDA_FUSE_DEC", get("TF_DSV41_CUDA_FUSE_DEC"), true);
+}
+
+/// TF_DSV41_ENGRAM_WKV_FP8 (unset / 0 off, 1 on): opt-in FP8 E4M3 quantization of engram.wkv on upload.
+pub fn engramWkvFp8(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_ENGRAM_WKV_FP8", get("TF_DSV41_ENGRAM_WKV_FP8"), false);
+}
+
+/// TF_DSV41_ENGRAM_X8 (unset / 0 off, 1 on): engram.wkv also held in 8 bits, exact, for windows of 2-16 rows.
+pub fn engramX8(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_ENGRAM_X8", get("TF_DSV41_ENGRAM_X8"), false);
+}
+
+/// TF_DSV41_IX_WP_KERNEL (unset / 0 off, 1 on): the search's head weights by our own kernel in small windows, exact.
+pub fn ixWpKernel(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_IX_WP_KERNEL", get("TF_DSV41_IX_WP_KERNEL"), false);
+}
+
+/// TF_DSV41_SEARCH_FIRST (unset / 0 off, 1 on; needs TF_DSV41_BRANCHES=1): block.Options.search_first.
+pub fn searchFirst(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_SEARCH_FIRST", get("TF_DSV41_SEARCH_FIRST"), false);
 }
 
 /// The decode R1 set (ATTN_SPLIT=4 and seven switches at 1), or TF_DSV41_R1 (wins): R1 runs whole or not at all.

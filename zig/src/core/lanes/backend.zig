@@ -140,6 +140,8 @@ pub const Backend = struct {
         verify_issue: ?*const fn (ptr: *anyopaque, windows: []const Window) anyerror!void = null,
         /// The oldest issued verify (these windows) finished into `out`; other rounds' calls may come in between.
         verify_complete: ?*const fn (ptr: *anyopaque, windows: []const Window, out: []Verified) anyerror!void = null,
+        /// After writing rounds inside a `piece` (lane_turns.zig): the device and the piece's stream as the piece left them.
+        resume_piece: ?*const fn (ptr: *anyopaque) anyerror!void = null,
         /// Before a verify: false when the stream's caches find no memory for `w`'s rows; it ends with `length`.
         grow: ?*const fn (ptr: *anyopaque, w: Window) bool = null,
         /// Roll each stream's caches back to its kept rows (a prefix count, or a tree's path).
@@ -187,7 +189,7 @@ pub const Backend = struct {
         finish: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
         /// `finish` minus the last row (Config.join_tail): true when that token is left for the first round.
         join: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!bool = null,
-        /// A round's pieces in one call (Config.piece_runs), maybe one forward; a failure fails them all.
+        /// A round's pieces in one call (Config.piece_runs), maybe one forward; a failure fails them all, one left at its piece (Piece.failed) that piece's stream alone.
         pieces: ?*const fn (ptr: *anyopaque, list: []const Piece) anyerror!void = null,
         /// Before a round's `finish` / `join` calls (Config.replay_runs): their shared work in one go.
         finals: ?*const fn (ptr: *anyopaque, streams: []const *Stream) anyerror!void = null,
@@ -204,7 +206,8 @@ pub const Backend = struct {
     };
 
     /// One stream's prompt rows [start, end) of a round (`save`: the prompt's snapshot right after them).
-    pub const Piece = struct { stream: *Stream, start: u64, end: u64, save: bool };
+    /// `failed`: where the callee leaves this piece's own failure, so that the round's others go on; null: the call fails.
+    pub const Piece = struct { stream: *Stream, start: u64, end: u64, save: bool, failed: ?*?anyerror = null };
 
     /// `begin`'s outcome: restored prefix tokens, damaged (saved entry failed), `why` its miss account (#3686).
     pub const Begun = struct { cached: u64 = 0, damaged: bool = false, why: ?@import("why.zig").Why = null };

@@ -34,8 +34,11 @@ pub const units = [_]cuda_build.Kernel{
 
 /// Optional images: the keyed sampler (TF_DSV41_SAMPLING) and two-tile linears (TF_DSV41_LIN2); empty, they refuse.
 pub const optional = [_]cuda_build.Kernel{
+    .{ .name = "dsv41_router_guard", .src = "deepseek_v41/router_guard", .min_sm = 80, .flags = &.{"-O3"} },
     .{ .name = "dsv41_sampling", .src = "deepseek_v41/sampling", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "dsv41_lin2", .src = "exl3_block/lin2", .min_sm = 90, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+    .{ .name = "dsv41_x3gm_fp8", .src = "exl3_block/x3gm_fp8", .min_sm = 89, .flags = &.{"-O3"} },
+    .{ .name = "dsv41_pfplain", .src = "exl3_block/pfplain", .min_sm = 89, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
 };
 
 /// The release-format set (release_fp8 checkpoints): sm_121a's block-scaled mma only, IEEE glue arithmetic.

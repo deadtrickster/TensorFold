@@ -13,6 +13,7 @@ const Disk = disk_mod.Disk;
 const jobs = @import("jobs.zig");
 const Job = jobs.Job;
 const miss = @import("store_miss.zig");
+const parks = @import("store_parks.zig");
 
 pub const none = prefix.none;
 
@@ -169,6 +170,31 @@ pub const Store = struct {
         return .{ .id = id, .ram = e.ram, .pos = e.pos };
     }
 
+    /// A place to resume inside a longer entry: the last page boundary up to `end` that `prompt` shares with a stored
+    /// entry, at least `least` tokens in, with that entry (`pos`: the boundary). RAM first; an NVMe entry comes back
+    /// whole before it is cut, so only one the prompt's own pages could hold.
+    pub fn findInside(s: *Store, tag: u32, prompt: []const i32, end: u64, least: u64) !?Hit {
+        const page = s.pool.page;
+        const d = try s.digests(tag, prompt[0..@intCast(@min(end, prompt.len))]);
+        const depth = s.index.sharedPages(d);
+        const pos = @as(u64, depth) * page;
+        if (depth == 0 or pos < least) return null;
+        const id = s.index.nearest(d[depth - 1], .ram) orelse s.index.nearest(d[depth - 1], .any) orelse return null;
+        const e = s.index.get(id);
+        if (!e.ram and (!e.extra.file or pool_mod.pagesFor(e.pos, page) > pool_mod.pagesFor(prompt.len, page))) return null;
+        return .{ .id = id, .ram = e.ram, .pos = pos };
+    }
+
+    /// Whether entry `id` holds the whole pages of `ids`.
+    pub fn sharesPages(s: *Store, id: u32, ids: []const i32) !bool {
+        const e = s.index.get(id);
+        const depth: u32 = @intCast(ids.len / s.pool.page);
+        if (depth == 0 or ids.len % s.pool.page != 0 or e.pos < ids.len) return false;
+        const d = try s.digests(e.tag, ids);
+        const n = s.index.nodeAt(id, depth) orelse return false;
+        return std.mem.eql(u8, &s.index.node(n).digest, &d[depth - 1]);
+    }
+
     pub fn link(s: *Store, id: u32) void {
         const x = &s.index.get(id).extra;
         x.older = s.newest;
@@ -196,6 +222,7 @@ pub const Store = struct {
     // RAM ownership transfers live in a separate module; helpers below also serve disk policy work.
     pub const save = @import("store_ram.zig").save;
     pub const restoreRam = @import("store_ram.zig").restoreRam;
+    pub const adoptRam = @import("store_ram.zig").adoptRam;
 
     /// A restored entry's ids (pos long): RAM from the index, else `given`, the prompt's prefix, checked.
     pub fn historyOf(s: *Store, id: u32, given: ?[]const i32, out: []i32) !void {
@@ -427,6 +454,19 @@ pub const Store = struct {
         s.stats.drops += 1;
     }
 
+    /// Removes this rank's copy of a failed restore's logical entry without touching an unrelated divergent id.
+    pub fn forgetDamaged(s: *Store, id: u32, want: ?@import("restore.zig").Want) !void {
+        var gone: ?u32 = null;
+        if (want) |w| {
+            if (s.index.has(id) and s.index.holds(id, w.pos, w.key)) gone = id else if (s.index.lookup(w.key)) |lid| {
+                if (s.index.holds(lid, w.pos, w.key)) gone = lid;
+            }
+        } else if (s.index.has(id) and s.index.get(id).live) gone = id;
+        const tid = gone orelse return;
+        if (s.index.get(tid).ram) try s.drop(tid);
+        if (s.index.get(tid).live) try s.forget(tid);
+    }
+
     /// Lets go of a RAM entry: dropped when covered, parked if the tier takes it, else dropped; returns a started park.
     pub fn evict(s: *Store, id: u32) !?*Job {
         const e = s.index.get(id);
@@ -451,7 +491,10 @@ pub const Store = struct {
     /// Evicts least recently used RAM entries past the bounded-state budget.
     pub fn trimRam(s: *Store, keep: u32) !void {
         var id = s.oldest;
-        while (s.bounded_total > s.policy.ram_bytes and s.ram_count > 1 and id != none) {
+        while (id != none) {
+            // an entry its park is still writing has left the budget already: no colder one goes in its place
+            const out = parks.leaving(s);
+            if (s.bounded_total - out.bytes <= s.policy.ram_bytes or s.ram_count - out.count <= 1) break;
             const next = s.index.get(id).extra.newer;
             if (id != keep and s.index.get(id).extra.job == null) _ = try s.evict(id);
             id = next;
@@ -477,7 +520,10 @@ pub const Store = struct {
     const Chat = struct { leaf: u32, recency: u64 };
 
     fn chatLess(_: void, a: Chat, b: Chat) bool {
-        return a.recency < b.recency or (a.recency == b.recency and a.leaf < b.leaf);
+        // A shared prefix can give several chats the same recency. enforce
+        // visits leaves oldest first and std.mem.sort is stable, so preserve
+        // that order on a tie. A reused entry id says nothing about age.
+        return a.recency < b.recency;
     }
 
     /// A chat is live while a slot maps its leaf's first page.

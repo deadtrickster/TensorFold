@@ -56,6 +56,7 @@ pub fn planWorkspace(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const 
         }
         try @import("index_scratch.zig").plan(wp, K4.rows, o4, f.cfg, K4.tag);
     }
+    try @import("forward_prefill_group.zig").plan(f, wp, layers);
     if (replay and f.opts.pf_tbo and rows >= 2 * block_prefill.tbo_min) {
         const enc = try encoderLayers(f, layers);
         const k4 = pf.state(f).k4;
@@ -84,9 +85,9 @@ pub fn planWorkspace(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const 
     }
 }
 
-/// The bytes the workspace allocates at a long prompt; 0 when neither TF_DSV41_PF_4K nor TF_DSV41_PF_TBO is on.
+/// The bytes the workspace allocates at a long prompt; 0 when TF_DSV41_PF_4K, _PF_TBO and _PF_GROUP are all off.
 pub fn workspaceBytes(f: *Forward, rows: u32) !u64 {
-    if (!(pf.state(f).k4 or (pf.state(f).mode == .replay and f.opts.pf_tbo))) return 0;
+    if (!(pf.state(f).k4 or (pf.state(f).mode == .replay and (f.opts.pf_tbo or pf.state(f).group > 1)))) return 0;
     var la = std.heap.ArenaAllocator.init(f.gpa);
     defer la.deinit();
     var wp: buffers.Plan = .{ .a = la.allocator() };
@@ -122,10 +123,17 @@ pub const K4 = struct {
     ready: bool = false,
     bytes: u64 = 0,
     allocs: u64 = 0,
+    reuses: u64 = 0,
+    kept: bool = false,
     releases: u64 = 0,
     /// the exchange send buffer and Engram rows while a 4K segment runs; the forward's own are never regrown
     send: ?cuda.DeviceBuffer = null,
     gathered: ?cuda.DeviceBuffer = null,
+
+    /// The number of the prompt that has it: a kept buffer (TF_DSV41_PF_WS_KEEP) goes to the next prompt without a new allocation.
+    pub fn taken(ws: *const K4) u64 {
+        return ws.allocs + ws.reuses;
+    }
 };
 
 /// The rows a prompt segment holds: 4,096 under TF_DSV41_PF_4K, else the forward's (the round planner's rows too).
@@ -195,22 +203,29 @@ pub fn wsArg(a: std.mem.Allocator, x: calls.Arg) !calls.Arg {
 /// The workspace's roles bound to one fresh zeroed allocation (the first 4K segment of a prompt).
 pub fn k4Acquire(f: *Forward) !void {
     const ws = &pf.state(f).k4ws;
+    // whose it is, also when what follows fails with the buffer taken: that slot's release gives it back (k4Leave)
+    defer f.slot.workspace = ws.taken();
     if (ws.ready) return;
     const pl = ws.plan orelse return error.Unbound;
     const total = planBytes(&pl);
     // the room was agreed first (wsAgreed): every rank fits the workspace above the hard floor
     const t0 = nowMs();
+    const reused = ws.buf != null and ws.kept;
     if (ws.buf != null) try f.runner.stream.synchronize();
     if (ws.buf == null) {
         ws.buf = try cuda.DeviceBuffer.alloc(f.runner.d, @max(total, 256));
         ws.bytes = total;
         ws.allocs += 1;
+    } else if (reused) {
+        ws.reuses += 1;
     }
     const b = ws.buf.?;
     errdefer for (pl.sizes.keys()) |k| {
         if (std.mem.indexOf(u8, k, K4.tag) != null) f.runner.forget(k);
     };
-    try b.fill8(0, null);
+    // on the runner's stream, which the synchronize below waits for: it is non-blocking, so zeros on the default stream could
+    // still be falling when the prompt's first launches write here
+    try b.fill8(0, f.runner.stream.handle);
     var at: u64 = 0;
     for (pl.sizes.keys(), pl.sizes.values()) |k, v| {
         if (std.mem.indexOf(u8, k, K4.tag) == null) continue;
@@ -219,8 +234,13 @@ pub fn k4Acquire(f: *Forward) !void {
     }
     try f.runner.stream.synchronize();
     ws.ready = true;
+    ws.kept = false;
     const ms = nowMs() - t0;
-    if (ws.allocs <= 4 or ws.allocs % 64 == 0) log.info("prefill 4K: rank {d}: workspace {d} MiB allocated and zeroed in {d:.1} ms (prompt {d}), held while the prompt prefills", .{ f.comm.rank(), total >> 20, ms, ws.allocs });
+    if (reused) {
+        if (ws.reuses <= 4 or ws.reuses % 64 == 0) log.info("prefill 4K: rank {d}: workspace {d} MiB reused and zeroed in {d:.1} ms (reuse {d})", .{ f.comm.rank(), total >> 20, ms, ws.reuses });
+    } else if (ws.allocs <= 4 or ws.allocs % 64 == 0) {
+        log.info("prefill 4K: rank {d}: workspace {d} MiB allocated and zeroed in {d:.1} ms (prompt {d}), held while the prompt prefills", .{ f.comm.rank(), total >> 20, ms, ws.allocs });
+    }
 }
 
 pub fn nowMs() f64 {
@@ -239,11 +259,37 @@ pub fn hardFloorGiB() !f64 {
     return @import("kv").budget.hardFloorGiB();
 }
 
+fn wsKeepEnabled() !bool {
+    return @import("sys").environment.read(bool, "TF_DSV41_PF_WS_KEEP", false);
+}
+
+/// The slot is being emptied: the workspace its prompt took and never finished with goes back. Every rank empties the
+/// slot at the same place of the leader's order (Forward.release), so the ranks go on holding the same.
+pub fn k4Leave(f: *Forward) !void {
+    const ws = &pf.state(f).k4ws;
+    if (ws.buf == null or ws.kept or f.slot.workspace != ws.taken()) return;
+    // the releases wait for the piece's end: in a cut of this prompt the rest of its layers still reads the workspace
+    if (pf.state(f).turns.in_turn) return error.PromptInsideTurn;
+    try k4Release(f);
+}
+
 /// The workspace back (a prompt's CED finish: no 4K segment runs until the next prompt's first).
 pub fn k4Release(f: *Forward) !void {
-    const ws = &pf.state(f).k4ws;
+    const st = pf.state(f);
+    const ws = &st.k4ws;
     var b = ws.buf orelse return;
     try f.runner.stream.synchronize();
+    if (try wsKeepEnabled()) {
+        const hard = try wsFloorGiB();
+        const avail = graphs.memAvailableGiB();
+        if (st.agreement == null) st.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
+        const keep = try st.agreement.?.agree().all(st.agreement.?.agree().ctx, (avail orelse 0) >= hard + 1.0);
+        if (keep) {
+            ws.ready = false;
+            ws.kept = true;
+            return;
+        }
+    }
     const before = graphs.memAvailableGiB();
     if (ws.plan) |pl| for (pl.sizes.keys()) |k| {
         if (std.mem.indexOf(u8, k, K4.tag) != null) f.runner.forget(k);

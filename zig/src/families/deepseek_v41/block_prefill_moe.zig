@@ -3,6 +3,7 @@
 const std = @import("std");
 const calls = @import("block_calls.zig");
 const gm2pf = @import("gm2pf.zig");
+const mhc_split = @import("mhc_split.zig");
 const prefill = @import("block_prefill.zig");
 const E = prefill.E;
 const Arg = calls.Arg;
@@ -33,6 +34,7 @@ pub fn moeSplit(s: *Seg, L: u32) !void {
     const xi = try e.buf("w.out.img", .{}, .bf16, &.{ ni, D });
     const xt: Arg = if (nt > 0) try e.buf("w.out.txt", .{}, .bf16, &.{ nt, D }) else try e.empty(.bf16);
     try e.glue("image_split", &.{ x, xi, xt });
+    try @import("cuda_non_bos_guard.zig").splitPositions(e, L, nt);
     const pi = try e.buf("L.moe16.img", .{}, .bf16, &.{ ni, D });
     try s.moeRows(L, ni, xi, "bias_vl", pi, false);
     var pt = try e.empty(.bf16);
@@ -43,25 +45,43 @@ pub fn moeSplit(s: *Seg, L: u32) !void {
     try e.glue("image_merge", &.{ pi, pt, try e.buf("L.moe16", .{}, .bf16, &.{ n, D }) });
 }
 
-/// The MoE over `n` rows at `x` into `part`; `again`: the layer's second call (its own MoE ticket).
-pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part: Arg, again: bool) !void {
+/// Layer L's routed experts as this rank holds them, and the type their outputs are written in.
+pub const Routed = struct {
+    topk: i64,
+    Et: i64,
+    D: i64,
+    I: i64,
+    y: calls.Dt,
+
+    pub fn of(e: *const E, L: u32, n: i64) !Routed {
+        const D: i64 = e.cfg.hidden;
+        const ex = e.cfg.expertsOf(L);
+        const topk: i64 = ex.topk;
+        const I: i64 = (try @import("partition.zig").expertShare(e.cfg, e.o.rank, e.o.world)).len;
+        const bf16_y = e.o.pf_moe_bf16_y and e.o.gm_v2 != .off and e.cfg.shared_experts > 0 and @rem(D, 4) == 0 and n * topk >= 64 and (I & 63) == 0 and (D & 127) == 0;
+        return .{ .topk = topk, .Et = ex.count, .D = D, .I = I, .y = if (bf16_y) .bf16 else .f32 };
+    }
+
+    /// The experts over `P` pairs in `io`: x3gm._run_v2's gm2_kernel launches (TF_DSV41_GM_V2, gm2pf.zig), after the ticket.
+    pub fn v2(r: Routed, e: *E, L: u32, P: i64, io: gm2pf.Io, ticket: Arg) !void {
+        try gm2pf.emit(e, e.o.gm_v2, .{ .L = L, .pre = try e.fmt("L{d}.moe", .{L}), .P = P, .Et = r.Et, .D = r.D, .I = r.I, .io = io, .ticket = ticket, .limit = E.dec(e.cfg.swiglu_limit), .widths = e.w.gm.get(L) });
+    }
+};
+
+/// The words the expert kernels take their passes by, zeroed; the step starts a layer's MoE for the glue.
+pub fn ticketOf(e: *E, again: bool) !Arg {
+    const ticket = try e.buf("L.gm.ticket", .{}, .i32, &.{2 * gm_widths});
+    try e.glue(if (again) "gm_ticket_again" else "gm_ticket", &.{ticket});
+    return ticket;
+}
+
+/// The router over `n` rows at `x`, the segment's from `first` on, into `pick` and `wts` (a row's experts and the shared slot).
+fn routeRows(s: *Seg, L: u32, x: Arg, n: i64, comptime bias: []const u8, pick: Arg, wts: Arg, first: i64) !void {
     const e = s.e;
-    // the call's own rows are the emitter's rows (the projections' M, their scratch): a plain n-row segment's MoE
-    const seg_rows = e.n;
-    e.n = n;
-    defer e.n = seg_rows;
-    if (e.o.format == .release_fp8) return @import("release_moe.zig").body(e, L, n, x, bias, part);
-    const D: i64 = e.cfg.hidden;
-    const ex = e.cfg.expertsOf(L);
-    const topk: i64 = ex.topk;
-    const slots: i64 = topk + 1;
-    const Et: i64 = ex.count;
-    const I: i64 = (try @import("partition.zig").expertShare(e.cfg, e.o.rank, e.o.world)).len;
-    const P = n * topk;
-    const pick = try e.buf("L.pick", .{}, .i32, &.{ n, slots });
-    const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
+    const r = try Routed.of(e, L, n);
+    const slots: i64 = r.topk + 1;
     // the router a launch a CHUNK of rows; calls of <= 16 rows the narrow kernel (TF_DSV41_RG_NARROW 2)
-    const logits = try e.buf("L.logits", .{}, .f32, &.{ n, Et });
+    const logits = try e.buf("L.logits", .{}, .f32, &.{ n, r.Et });
     var c0: i64 = 0;
     while (c0 < n) : (c0 += router_chunk) {
         const m = @min(router_chunk, n - c0);
@@ -71,10 +91,10 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
         } else 16;
         const cfg: [2]i64 = if (n <= 16) .{ 2, 0 } else if (m > 16) .{ 8, 2 } else .{ 8, 1 };
         try e.ext("tf_dsv41_router_gemv_v2.route", &.{
-            if (whole) x else try rowsOf(e, x, .bf16, c0, m, D),        try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ Et, D }),
-            try e.weight("L{d}.moe." ++ bias, .{L}, .f32, &.{Et}),      if (whole) pick else try rowsOf(e, pick, .i32, c0, m, slots),
-            if (whole) wts else try rowsOf(e, wts, .f32, c0, m, slots), if (whole) logits else try rowsOf(e, logits, .f32, c0, m, Et),
-            try e.buf("s.router.cnt", .{}, .i32, &.{128}),              .{ .i = topk },
+            if (whole) x else try rowsOf(e, x, .bf16, c0, m, r.D),      try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ r.Et, r.D }),
+            try e.weight("L{d}.moe." ++ bias, .{L}, .f32, &.{r.Et}),    if (whole) pick else try rowsOf(e, pick, .i32, c0, m, slots),
+            if (whole) wts else try rowsOf(e, wts, .f32, c0, m, slots), if (whole) logits else try rowsOf(e, logits, .f32, c0, m, r.Et),
+            try e.buf("s.router.cnt", .{}, .i32, &.{128}),              .{ .i = r.topk },
             .{ .i = slots },                                            .{ .f = E.dec(e.cfg.routed_scale) },
             .{ .i = tile },                                             .{ .i = cfg[0] },
             .{ .i = cfg[1] },                                           .{ .b = true },
@@ -90,11 +110,71 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
             more[last.args.len] = .{ .arg = .{ .list = &.{} } };
             last.args = more;
         } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }});
+        if (comptime std.mem.eql(u8, bias, "bias"))
+            try @import("cuda_non_bos_guard.zig").route(e, L, if (e.o.image_rows != 0) "w.guard.text_pos" else if (s.multi != null) "w.mpos64" else "w.pos64", first + c0);
     }
+}
+
+/// TF_DSV41_ROUTER_OWN: this rank's rows routed where the experts' site left them (`x`), before the input travels; the arguments
+/// the site's gather takes the routes along by: this rank's (picks, then weights), and where both ranks' rows go. Each row is
+/// routed by itself, so the picks are those of the whole segment's router. After Flare's row-sharded reading
+/// (local-inference-lab/hyperflare-blackwell-recipes, Apache-2.0).
+pub fn routeOwn(s: *Seg, L: u32, cut: mhc_split.Cut, x: Arg) ![3]Arg {
+    const e = s.e;
+    const m = cut.rows(e.o.rank);
+    const slots: i64 = @as(i64, e.cfg.expertsOf(L).topk) + 1;
+    const own = try e.buf("L.mhc.routes", .{}, .i32, &.{ 2, cut.big(), slots });
+    const pick = try e.view(own.t.role, .i32, &.{ m, slots }, &.{ slots, 1 }, 0);
+    const wts = try e.view(own.t.role, .f32, &.{ m, slots }, &.{ slots, 1 }, cut.big() * slots * 4);
+    try routeRows(s, L, x, m, "bias", pick, wts, cut.mine(e.o.rank)[0]);
+    s.routed = true;
+    return .{ own, try e.buf("L.pick", .{}, .i32, &.{ cut.n, slots }), try e.buf("L.wts", .{}, .f32, &.{ cut.n, slots }) };
+}
+
+/// Whether a split segment's rows are routed on their own rank: text alone, whose rows all take the one bias.
+pub fn routesOwn(e: *const E) bool {
+    return e.o.pf_router_own and e.o.image_rows == 0 and e.o.format != .release_fp8;
+}
+
+/// The MoE over `n` rows at `x` into `part`; `again`: the layer's second call (its own MoE ticket).
+pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part: Arg, again: bool) !void {
+    const e = s.e;
+    // the call's own rows are the emitter's rows (the projections' M, their scratch): a plain n-row segment's MoE
+    const seg_rows = e.n;
+    e.n = n;
+    defer e.n = seg_rows;
+    if (e.o.format == .release_fp8) {
+        const first = e.out.items.len;
+        try @import("release_moe.zig").body(e, L, n, x, bias, part);
+        if (s.multi != null) for (e.out.items[first..]) |*call| {
+            if (std.mem.endsWith(u8, call.name, ".route_guard")) @constCast(call.args)[@import("cuda_non_bos_guard.zig").position_arg].arg.t.role = .{ .buf = "w.mpos64" };
+        };
+        return;
+    }
+    const routed_x = try Routed.of(e, L, n);
+    const D = routed_x.D;
+    const topk = routed_x.topk;
+    const slots: i64 = topk + 1;
+    const Et = routed_x.Et;
+    const I = routed_x.I;
+    const P = n * topk;
+    const pick = try e.buf("L.pick", .{}, .i32, &.{ n, slots });
+    const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
+    if (s.routed) s.routed = false else try routeRows(s, L, x, n, bias, pick, wts, 0);
     // the kit's fp16 weights, the shared slot masked, the routed slots' contiguous copies
     const rs: i64 = if (n == 1) slots else topk;
-    const pk = try e.view(.{ .buf = "L.gm.pick" }, .i32, &.{ n, topk }, &.{ rs, 1 }, 0);
-    const w6 = try e.view(.{ .buf = "L.gm.wts" }, .f32, &.{ n, topk }, &.{ rs, 1 }, 0);
+    const y_dtype = routed_x.y;
+    // a group's member (block_prefill_group.zig) has its routed rows in the group's buffers
+    const io: gm2pf.Io = if (e.member) |m| try m.rows.io(e, n, topk, D, I, y_dtype) else .{
+        .pk = try e.view(.{ .buf = "L.gm.pick" }, .i32, &.{ n, topk }, &.{ rs, 1 }, 0),
+        .w6 = try e.view(.{ .buf = "L.gm.wts" }, .f32, &.{ n, topk }, &.{ rs, 1 }, 0),
+        .xg = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, 0),
+        .xu = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, P * D * 2),
+        .xd = try e.view(.{ .buf = "s.ex.xg" }, .f16, &.{ P, I }, &.{ I, 1 }, 0),
+        .y = try e.view(.{ .buf = "s.ex.z" }, y_dtype, &.{ P, D }, &.{ D, 1 }, 0),
+    };
+    const pk = io.pk;
+    const w6 = io.w6;
     try e.glue("gm_picks", &.{ pick, wts, pk, w6 });
     // one ragged row block: rot, a gate/up launch a gate width present, a down launch a down width, combine
     const widths = e.w.gm.get(L);
@@ -104,21 +184,24 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
     const whole_block = e.o.pf4k or e.o.world > 2;
     if (!whole_block and (P * D > zb or P * I > rows * (topk + 1) * D)) return error.Unsupported;
     const pre = try e.fmt("L{d}.moe", .{L});
-    const xg = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, 0);
-    const xu = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, P * D * 2);
-    const xd = try e.view(.{ .buf = "s.ex.xg" }, .f16, &.{ P, I }, &.{ I, 1 }, 0);
-    const y = try e.view(.{ .buf = "s.ex.z" }, .f32, &.{ P, D }, &.{ D, 1 }, 0);
+    const xg = io.xg;
+    const xu = io.xu;
+    const xd = io.xd;
+    const y = io.y;
     try e.ext("tf_dsv41_x3gm_v1.rot", &.{
         x,           .{ .i = D }, pk,          try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
         xg,          xu,          .{ .i = D }, .{ .i = topk },                                        .{ .i = P },
         .{ .i = 2 },
     });
-    const ticket = try e.buf("L.gm.ticket", .{}, .i32, &.{2 * gm_widths});
-    try e.glue(if (again) "gm_ticket_again" else "gm_ticket", &.{ticket});
+    if (io.scales) |s2| try e.appendLast(&.{ s2[0], s2[1] });
     const tmax = @divFloor(P, gm_bm) + Et + 1;
     const lim: f64 = E.dec(e.cfg.swiglu_limit);
-    // TF_DSV41_GM_V2 (gm2pf.zig): x3gm._run_v2's gm2_kernel launches in place of the loop below
-    if (e.o.gm_v2 != .off) try gm2pf.emit(e, e.o.gm_v2, .{ .L = L, .pre = pre, .P = P, .Et = Et, .D = D, .I = I, .pk = pk, .xg = xg, .xu = xu, .xd = xd, .y = y, .ticket = ticket, .limit = lim, .widths = widths }) else for (0..2) |down| {
+    // the group runs its members' routed experts once, here; then each member goes on
+    const ticket = if (e.member) |m| none: {
+        try m.cuts.append(e.a, .{ .layer = L, .experts = e.out.items.len, .end = 0 });
+        break :none Arg.none;
+    } else try ticketOf(e, again);
+    if (e.member != null) {} else if (e.o.gm_v2 != .off) try routed_x.v2(e, L, P, io, ticket) else for (0..2) |down| {
         const wd = (widths orelse return error.NoWidth)[down];
         var j: i64 = 0;
         for (0..32) |kk| {
@@ -179,17 +262,15 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
             const ur = try rowsOf(e, u, .f32, r[0], m, I);
             const ar = try rowsOf(e, act, .f32, r[0], m, I);
             const yr = try rowsOf(e, sy, .f32, r[0], m, D);
-            try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, xr, D, I, gr);
-            try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, xr, D, I, ur);
-            try e.glue("swiglu", &.{ gr, ur, ar, .{ .f = lim } });
-            try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, ar, I, D, yr);
+            try s.projPair(.stored, xr, D, try e.fmt("{s}.w1", .{sh}), I, gr, try e.fmt("{s}.w3", .{sh}), I, ur);
+            try s.swigluProj(gr, ur, ar, lim, try e.fmt("{s}.w2", .{sh}), I, D, yr);
             if (routed) |rbuf| {
                 try finishMoeOutput(e, try rowsOf(e, rbuf, .f32, r[0], m, D), y, w6, yr, try rowsOf(e, part, .bf16, r[0], m, D), m, D, topk);
             } else {
                 try finishMoeOutput(
                     e,
                     null,
-                    try rowsOf(e, y, .f32, r[0] * topk, m * topk, D),
+                    try rowsOf(e, y, y_dtype, r[0] * topk, m * topk, D),
                     try rowsOf(e, w6, .f32, r[0], m, topk),
                     yr,
                     try rowsOf(e, part, .bf16, r[0], m, D),
@@ -210,12 +291,11 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
         const u = try e.buf("L.sh.u", .{}, .f32, &.{ n, I });
         const act = try e.buf("L.sh.act", .{}, .f32, &.{ n, I });
         const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
-        try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, x, D, I, g);
-        try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, x, D, I, u);
-        try e.glue("swiglu", &.{ g, u, act, .{ .f = lim } });
-        try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, act, I, D, sy);
+        try s.projPair(.stored, x, D, try e.fmt("{s}.w1", .{sh}), I, g, try e.fmt("{s}.w3", .{sh}), I, u);
+        try s.swigluProj(g, u, act, lim, try e.fmt("{s}.w2", .{sh}), I, D, sy);
         try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
     } else try e.glue("moe_sum", &.{ routed.?, part });
+    if (e.member) |m| m.cuts.items[m.cuts.items.len - 1].end = e.out.items.len;
 }
 
 /// Pre-combine routed experts when shared experts are disabled or `D % 4 != 0`.
@@ -245,19 +325,50 @@ pub fn engram(s: *Seg, L: u32) !void {
     const kv = try e.buf("L.engram.kv", .{}, .bf16, &.{ n, N });
     const rws = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
     try e.glue("engram_rows", &.{ rws, .{ .i = L } });
-    try s.proj(try e.fmt("L{d}.engram.wkv", .{L}), .strips, rws, K, N, kv);
+    const wkv = try e.fmt("L{d}.engram.wkv", .{L});
+    if (e.o.engram_wkv_shard and e.o.world > 1 and e.w.plain(wkv)) {
+        const N_local: i64 = (try @import("partition.zig").share(@intCast(N), e.o.rank, e.o.world)).len;
+        const kv_part = try e.view(.{ .buf = "L.engram.kv" }, .bf16, &.{ n, N_local }, &.{ N_local, 1 }, 0);
+        const chunk: i64 = @min(n, 256);
+        const kv_recv = try e.buf("L.engram.kv_recv", .{}, .bf16, &.{ e.o.world, chunk, N_local });
+        try s.plain(wkv, rws, K, N_local, kv_part);
+        if (s.short and e.o.l2pf_engram_late) try e.prefetchX(L);
+        try e.glue("engram_wkv_gather", &.{ kv_part, kv_recv, kv });
+    } else {
+        try s.proj(wkv, .strips, rws, K, N, kv);
+        if (s.short and e.o.l2pf_engram_late) try e.prefetchX(L);
+    }
     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
     // image positions (TF_DSV41_IMAGES=native): the gate times vision.window's keep (0 there)
     const keep: ?Arg = if (e.o.image_keep) try e.buf("w.engram.keep", .{}, .f32, &.{n}) else null;
     if (keep) |k| try e.glue("image_keep", &.{k});
-    try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
-        .{ .name = "X", .arg = try e.streams() },                              .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
-        .{ .name = "KV", .arg = kv },                                          .{ .name = "kv_stride", .arg = .{ .i = N } },
-        .{ .name = "QK", .arg = qk },                                          .{ .name = "KEEP", .arg = keep orelse qk },
-        .{ .name = "GATE", .arg = qk },                                        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },
-        .{ .name = "clamp", .arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) } }, .{ .name = "sqrt_d", .arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) } },
-        .{ .name = "D", .arg = .{ .i = D } },                                  .{ .name = "BK", .arg = .{ .i = 64 } },
-        .{ .name = "UB", .arg = .{ .i = 1024 } },                              .{ .name = "HAS_KEEP", .arg = .{ .b = keep != null } },
-        .{ .name = "HAS_GATE", .arg = .{ .b = false } },
-    });
+    // TF_DSV41_MHC_PF_SPLIT: the streams hold this rank's rows alone, so only those are fused
+    const lo: i64, const m: i64 = if (s.mhc_active) blk: {
+        const mine = s.mhc_cut.?.mine(e.o.rank);
+        break :blk .{ mine[0], mine[1] - mine[0] };
+    } else .{ 0, n };
+    const x_all = try e.streams();
+    const x = if (m == n) x_all else try rowsOf(e, x_all, .bf16, lo, m, 4 * D);
+    const kv_in = if (m == n) kv else try rowsOf(e, kv, .bf16, lo, m, N);
+    const keep_in: ?Arg = if (keep) |k| (if (m == n) k else try e.view(k.t.role, .f32, &.{m}, &.{1}, k.t.offset + lo * 4)) else null;
+    const eps: Arg = .{ .f = E.dec(e.cfg.eps) };
+    const clamp: Arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) };
+    const sqrt_d: Arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) };
+    if (e.o.cuda_fuse_dec and e.cfg.hc_mult == 4 and N >= 5 * D and @rem(D, 8) == 0) {
+        try e.ext("tf_dsv41_glue_v1.engram_fuse_dec", &.{
+            x,   .{ .i = 4 * D }, kv_in,  .{ .i = N }, qk,                     keep_in orelse .none, .none,
+            eps, clamp,           sqrt_d, .{ .i = D }, .{ .b = keep != null }, .{ .b = false },
+        });
+    } else {
+        try e.triton("_fuse_dec", .{ m, 1, 1 }, &.{
+            .{ .name = "X", .arg = x },                      .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+            .{ .name = "KV", .arg = kv_in },                 .{ .name = "kv_stride", .arg = .{ .i = N } },
+            .{ .name = "QK", .arg = qk },                    .{ .name = "KEEP", .arg = keep_in orelse qk },
+            .{ .name = "GATE", .arg = qk },                  .{ .name = "eps", .arg = eps },
+            .{ .name = "clamp", .arg = clamp },              .{ .name = "sqrt_d", .arg = sqrt_d },
+            .{ .name = "D", .arg = .{ .i = D } },            .{ .name = "BK", .arg = .{ .i = 64 } },
+            .{ .name = "UB", .arg = .{ .i = 1024 } },        .{ .name = "HAS_KEEP", .arg = .{ .b = keep != null } },
+            .{ .name = "HAS_GATE", .arg = .{ .b = false } },
+        });
+    }
 }

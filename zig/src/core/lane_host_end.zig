@@ -29,24 +29,54 @@ pub fn takeCancels(h: *LaneHost) void {
             break;
         };
         h.unlock();
-        if (found) |job| {
-            if (job.fill_began and job.prefilled == null and !job.stream.finished) if (h.core.backend.vtable.cancel_prefill) |keep_prefix| {
-                h.core.settleOrKeep(); // a partial prompt is kept with no pipelined round in flight
-                @import("lane_host_load.zig").calling(h, job);
-                keep_prefix(h.core.backend.ptr, &job.stream) catch |err| {
-                    _ = dropFailed(h, job, err);
-                    continue;
-                };
-            };
-            if (job.started and !job.stream.finished) h.core.discard(&job.stream);
-            // a cancel between two prompt calls ends the request with no call failing: this line marks the end
-            if (job.fill_began) if (h.trace) |t| {
-                const at = t.now();
-                t.line(.{ .t0_ns = at, .t1_ns = at, .kind = .cancel, .id = job.id, .stream = job.seq, .rows_to = job.stream.fill_at.load(.monotonic) });
-            };
-            h.finish(job, .cancelled, "");
-        }
+        if (found) |job| endCancelled(h, job);
     }
+}
+
+/// `takeCancels` inside a prompt piece (lane_turns.zig): only streams that write end here. A name of a prompt being read,
+/// or of one this round's plan holds, stays for `takeCancels` after the round. One name at a time, so nothing is allocated.
+pub fn takeWriterCancels(h: *LaneHost) void {
+    while (true) {
+        var found: ?*Job = null;
+        h.lock();
+        for (h.cancels.items, 0..) |id, i| if (writer(h, id)) |job| {
+            _ = h.cancels.orderedRemove(i);
+            for (h.admitted.items, 0..) |x, at| if (x == job) {
+                _ = h.admitted.orderedRemove(at);
+                break;
+            };
+            found = job;
+            break;
+        };
+        h.unlock();
+        endCancelled(h, found orelse return);
+    }
+}
+
+/// The admitted job of this name whose stream the core has in its rounds.
+fn writer(h: *const LaneHost, id: @FieldType(Job, "id")) ?*Job {
+    for (h.admitted.items) |job| if (job.id == id and job.started)
+        for (h.core.live.items) |s| if (s == &job.stream) return job;
+    return null;
+}
+
+/// Ends a cancelled job that has left the lists.
+fn endCancelled(h: *LaneHost, job: *Job) void {
+    if (job.fill_began and job.prefilled == null and !job.stream.finished) if (h.core.backend.vtable.cancel_prefill) |keep_prefix| {
+        h.core.settleOrKeep(); // a partial prompt is kept with no pipelined round in flight
+        @import("lane_host_load.zig").calling(h, job);
+        keep_prefix(h.core.backend.ptr, &job.stream) catch |err| {
+            _ = dropFailed(h, job, err);
+            return;
+        };
+    };
+    if (job.started and !job.stream.finished) h.core.discard(&job.stream);
+    // a cancel between two prompt calls ends the request with no call failing: this line marks the end
+    if (job.fill_began) if (h.trace) |t| {
+        const at = t.now();
+        t.line(.{ .t0_ns = at, .t1_ns = at, .kind = .cancel, .id = job.id, .stream = job.seq, .rows_to = job.stream.fill_at.load(.monotonic) });
+    };
+    h.finish(job, .cancelled, "");
 }
 
 /// The backend's failure hook hears a round's or request's error; the caller chooses the message.

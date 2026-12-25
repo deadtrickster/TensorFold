@@ -1,0 +1,437 @@
+//! `switch-bits DIR [IMAGE ...]`: LIN2_CLUSTER and MHC_PROJ_MIN_ROWS on against off, byte for byte, on one layer's
+//! real tensors. Outputs filled with NaN first, 20 repeats a row count; then spoiled inputs, each of which must be caught.
+//! LIN2_CLUSTER: 1-32 rows (its own limit) against the served path (LIN2=1), BF16 output and FP32, where a wrong order
+//! of sums is not rounded away, two inputs in turn, so that what a run leaves in shared memory is wrong for the next.
+//! IMAGE: a kernel built wrong on purpose, lin2-*.fatbin or mhc-*.fatbin, that the same comparison must catch.
+
+const std = @import("std");
+const cuda = @import("cuda");
+const dsv41 = @import("dsv41_kernels");
+const check = @import("../check.zig");
+
+const dense = dsv41.dense;
+const mhc = dsv41.ops.mhc;
+const Gpu = check.Gpu;
+const Buf = cuda.DeviceBuffer;
+
+const repeats = 20;
+const rows_max = mhc.MAXR;
+const lin_rows = 32; // the cluster kernel's limit, two tiles of 16
+const D = 5120;
+const nan32: u32 = 0x7fc1_7fc1; // a NaN as fp32, and as bf16 or fp16 in each half
+
+pub const Rng = struct {
+    s: u64 = 0x9e3779b97f4a7c15,
+    fn unit(r: *Rng) f64 {
+        r.s ^= r.s << 13;
+        r.s ^= r.s >> 7;
+        r.s ^= r.s << 17;
+        return (@as(f64, @floatFromInt(r.s >> 12)) + 0.5) / @as(f64, 1 << 52);
+    }
+    /// A normal draw, one in 512 of them thirty times as large (a residual stream's outliers).
+    pub fn draw(r: *Rng, sd: f64) f32 {
+        const g = @sqrt(-2.0 * @log(r.unit())) * @cos(2.0 * std.math.pi * r.unit());
+        return @floatCast(g * sd * @as(f64, if (r.unit() < 1.0 / 512.0) 30.0 else 1.0));
+    }
+};
+
+pub fn bf16(x: f32) u16 { // round to nearest, ties to even; a NaN gives the one torch writes (the sum below would overflow)
+    if (std.math.isNan(x)) return 0x7fc0;
+    const b: u32 = @bitCast(x);
+    return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
+}
+
+const Ctx = struct {
+    gpu: Gpu,
+    dir: []const u8,
+    stream: cuda.Stream,
+    rng: Rng = .{},
+
+    fn file(c: Ctx, name: []const u8) ![]u8 {
+        const p = try std.fs.path.join(c.gpu.gpa, &.{ c.dir, name });
+        defer c.gpu.gpa.free(p);
+        return std.Io.Dir.cwd().readFileAlloc(c.gpu.io, p, c.gpu.gpa, .limited(1 << 26));
+    }
+    fn load(c: Ctx, name: []const u8) !Buf {
+        const b = try c.file(name);
+        defer c.gpu.gpa.free(b);
+        return Buf.fromHost(c.gpu.d, b);
+    }
+    fn normals(c: *Ctx, n: usize, sd: f64) !Buf {
+        const h = try c.gpu.gpa.alloc(u16, n);
+        defer c.gpu.gpa.free(h);
+        for (h) |*v| v.* = bf16(c.rng.draw(sd));
+        return Buf.fromHost(c.gpu.d, std.mem.sliceAsBytes(h));
+    }
+    fn uniform(c: *Ctx, n: usize, hi: f64) !Buf {
+        const h = try c.gpu.gpa.alloc(f32, n);
+        defer c.gpu.gpa.free(h);
+        for (h) |*v| v.* = @floatCast(hi * c.rng.unit());
+        return Buf.fromHost(c.gpu.d, std.mem.sliceAsBytes(h));
+    }
+    fn blank(c: Ctx, len: usize) !Buf {
+        const b = try Buf.alloc(c.gpu.d, std.mem.alignForward(usize, len, 256));
+        try b.fill32(nan32, null);
+        return b;
+    }
+    /// The bytes of `bs`, one after the other.
+    fn bytes(c: Ctx, bs: []const Buf) ![]u8 {
+        try c.stream.synchronize();
+        var n: usize = 0;
+        for (bs) |b| n += b.len;
+        const out = try c.gpu.gpa.alloc(u8, n);
+        n = 0;
+        for (bs) |b| {
+            try b.download(0, out[n..][0..b.len]);
+            n += b.len;
+        }
+        return out;
+    }
+    fn zeros(c: Ctx, b: Buf, what: []const u8) !void {
+        const x = try c.bytes(&.{b});
+        defer c.gpu.gpa.free(x);
+        for (x) |v| try check.expect(v == 0, "{s}: a counter was left at another value than zero", .{what});
+    }
+    /// One bit of `b` turned over at byte `at` (called again: turned back).
+    fn flip(c: Ctx, b: Buf, at: usize) !void {
+        var x: [1]u8 = undefined;
+        try c.stream.synchronize();
+        try b.download(at, &x);
+        x[0] ^= 1;
+        const one: Buf = .{ .d = c.gpu.d, .ptr = b.ptr + at, .len = 1 };
+        try one.upload(0, &x);
+    }
+};
+
+/// How a run is spoiled on purpose: each must change the bytes the test compares.
+fn mustCatch(want: []const u8, got: []const u8, what: []const u8) !void {
+    try check.expect(!std.mem.eql(u8, want, got), "{s}: a spoiled run passed, so this test proves nothing", .{what});
+}
+
+// -- LIN2_CLUSTER ------------------------------------------------------------------------------------------------
+
+/// A launch of two projections as served on a Spark (fusedEx's gb10 plan: 2 splits, 8 warps).
+const Pair = struct {
+    names: [2][]const u8,
+    n: [2]usize,
+    segs: [2]dense.Seg,
+    T: [2]Buf,
+    suh: [2]Buf,
+    svh: [2]Buf,
+    x: [2]Buf,
+    xh: Buf,
+    y: Buf,
+    z: Buf,
+    counters: Buf,
+
+    fn init(c: *Ctx, o: dense.Ops, names: [2][]const u8, n: [2]usize) !Pair {
+        var p: Pair = undefined;
+        p.names = names;
+        p.n = n;
+        var nb: [96]u8 = undefined;
+        for (names, n, 0..) |w, cols, i| {
+            var s = try c.load(try std.fmt.bufPrint(&nb, "{s}.strips.bin", .{w}));
+            defer s.free();
+            const words = s.len / 4;
+            p.T[i] = try Buf.alloc(c.gpu.d, s.len);
+            try o.relayout(s.ptr, p.T[i].ptr, words, 10, D, true);
+            try c.stream.synchronize();
+            p.suh[i] = try c.load(try std.fmt.bufPrint(&nb, "{s}.suh.bin", .{w}));
+            p.svh[i] = try c.load(try std.fmt.bufPrint(&nb, "{s}.svh.bin", .{w}));
+            p.segs[i] = .{ .k = D, .n = cols, .k2 = 10, .sk = 2, .wk = 8, .out = i };
+            try check.expect(words == (D / 16) * (cols / 16) * 40, "{s}: {d} words, not K2 10's", .{ w, words });
+        }
+        const lay = try dense.layout(&p.segs, lin_rows);
+        for (&p.x) |*x| x.* = try c.normals(lin_rows * D, 0.6);
+        p.xh = try c.blank(2 * lay.xh_total);
+        p.y = try c.blank(4 * lin_rows * (n[0] + n[1]));
+        p.z = try c.blank(4 * lay.z_total);
+        p.counters = try Buf.alloc(c.gpu.d, 4 * lay.c_total);
+        try p.counters.fill8(0, null);
+        return p;
+    }
+
+    fn deinit(p: *Pair) void {
+        for (0..2) |i| {
+            p.T[i].free();
+            p.suh[i].free();
+            p.svh[i].free();
+            p.x[i].free();
+        }
+        inline for (.{ "xh", "y", "z", "counters" }) |f| @field(p, f).free();
+    }
+
+    /// rot_in and the linear at `m` rows of input `in` into NaN-filled buffers; the output's bytes, rows past `m` included.
+    fn run(p: *Pair, c: Ctx, o: dense.Ops, m: usize, in: usize, dt: dense.DType, swap: bool) ![]u8 {
+        inline for (.{ "xh", "y", "z" }) |f| try @field(p, f).fill32(nan32, null);
+        const lay = try dense.layout(&p.segs, m);
+        try check.expect(lay.n_launches == 1, "two projections of one width take one launch", .{});
+        const x = p.x[in].ptr;
+        const ins = [_]dense.RotIn{ .{ .x = x, .ld = D, .dtype = .bf16, .suh = p.suh[0].ptr }, .{ .x = x, .ld = D, .dtype = .bf16, .suh = p.suh[1].ptr } };
+        try o.segRotIn(dense.rotTable(lay, &p.segs, &ins, 0, p.xh.ptr, 0), m, false);
+        const a: usize = if (swap) 1 else 0;
+        const bytes_out: usize = if (dt == .f32) 4 else 2;
+        const bufs = [_]dense.SegBufs{
+            .{ .T = p.T[0].ptr, .svh = p.svh[a].ptr, .y = p.y.ptr, .ld = p.n[0] },
+            .{ .T = p.T[1].ptr, .svh = p.svh[1].ptr, .y = p.y.ptr + bytes_out * lin_rows * p.n[0], .ld = p.n[1] },
+        };
+        const l = lay.launches[0];
+        try o.lanesLinear(dense.linTable(lay, l, &p.segs, &bufs, dt, p.xh.ptr, p.z.ptr, p.counters.ptr), dt, m, l, 1, false);
+        return c.bytes(&.{p.y});
+    }
+};
+
+const dts = [_]dense.DType{ .bf16, .f32 };
+
+/// The served kernel's bytes at 1-32 rows of both inputs in both output types.
+const Want = struct {
+    b: [lin_rows + 1][2][2][]u8,
+
+    fn init(c: *Ctx, p: *Pair, off: dense.Ops) !Want {
+        var w: Want = undefined;
+        for (1..lin_rows + 1) |m| for (dts, 0..) |dt, d| for (0..2) |in| {
+            w.b[m][d][in] = try p.run(c.*, off, m, in, dt, false);
+            try c.zeros(p.counters, "LIN2_CLUSTER=0");
+            // the window's rows are numbers and the rest untouched: the comparison is not of two empty buffers
+            for (0..lin_rows) |row| {
+                const at = row * p.n[0];
+                const blank = if (dt == .f32) std.mem.bytesAsSlice(u32, w.b[m][d][in])[at] == nan32 else std.mem.bytesAsSlice(u16, w.b[m][d][in])[at] == @as(u16, @truncate(nan32));
+                try check.expect(blank == (row >= m), "{s}, {d} rows: row {d} is not as it must be", .{ p.names[0], m, row });
+            }
+        };
+        return w;
+    }
+    fn deinit(w: *Want, gpa: std.mem.Allocator) void {
+        for (w.b[1..]) |*m| for (m) |*d| for (d) |b| gpa.free(b);
+    }
+};
+
+/// A difference between two kernels: where the first one showed, and how many of the runs differed.
+const Miss = struct { rows: usize = 0, dt: usize = 0, repeat: usize = 0, of_bf16: usize = 0, of_f32: usize = 0 };
+
+/// `on` against the served bytes: `reps` runs a row count and output type, the two inputs in turn.
+fn compare(c: *Ctx, p: *Pair, w: *const Want, on: dense.Ops, reps: usize) !Miss {
+    var miss: Miss = .{};
+    for (1..lin_rows + 1) |m| for (dts, 0..) |dt, d| for (0..reps) |r| {
+        const got = try p.run(c.*, on, m, r % 2, dt, false);
+        defer c.gpu.gpa.free(got);
+        if (std.mem.eql(u8, got, w.b[m][d][r % 2])) continue;
+        if (miss.of_bf16 + miss.of_f32 == 0) {
+            miss.rows = m;
+            miss.dt = d;
+            miss.repeat = r;
+        }
+        if (d == 0) miss.of_bf16 += 1 else miss.of_f32 += 1;
+    };
+    return miss;
+}
+
+fn cluster(c: *Ctx, off: dense.Ops, on: dense.Ops, broken: []const Broken, names: [2][]const u8, n: [2]usize) !void {
+    const gpa = c.gpu.gpa;
+    var p = try Pair.init(c, off, names, n);
+    defer p.deinit();
+    const bufs = [_]dense.SegBufs{ .{ .T = 0, .svh = 0, .y = 0, .ld = n[0] }, .{ .T = 0, .svh = 0, .y = 0, .ld = n[1] } };
+    for ([_]usize{ 1, 16, 17, 32 }) |m| {
+        const lay = try dense.layout(&p.segs, m);
+        try check.expect(dense.clusterSplits(dense.linTable(lay, lay.launches[0], &p.segs, &bufs, .bf16, 0, 0, 0), m) == 2, "{s}: the cluster kernel does not take this launch at {d} rows, nothing is tested", .{ names[0], m });
+    }
+    var want = try Want.init(c, &p, off);
+    defer want.deinit(gpa);
+    const miss = try compare(c, &p, &want, on, repeats);
+    try check.expect(miss.of_bf16 + miss.of_f32 == 0, "LIN2_CLUSTER {s} + {s}: {d} BF16 and {d} FP32 runs differ, the first at {d} rows, {t}, repeat {d}", .{ names[0], names[1], miss.of_bf16, miss.of_f32, miss.rows, dts[miss.dt], miss.repeat });
+    for (broken) |b| {
+        const m = try compare(c, &p, &want, .{ .f = &b.f, .s = c.stream }, 4);
+        try check.expect(m.of_bf16 + m.of_f32 > 0, "{s}: a kernel built wrong gave the right bytes, so this test proves nothing about that fault", .{b.name});
+        std.debug.print("CAUGHT {s} on {s} + {s}: {d} of {d} BF16 runs, {d} of {d} FP32 runs, the first at {d} rows\n", .{ b.name, names[0], names[1], m.of_bf16, 4 * lin_rows, m.of_f32, 4 * lin_rows, m.rows });
+    }
+    for ([_][]const u8{ "a trellis bit", "a scale bit", "an input bit", "a row fewer", "another projection's scales" }, 0..) |name, k| {
+        const m: usize = if (k % 2 == 0) 6 else 22;
+        const spoil = [_]?struct { Buf, usize }{ .{ p.T[0], p.T[0].len / 2 + 1 }, .{ p.svh[1], 101 }, .{ p.x[0], 2 * (5 * D + 77) + 1 }, null, null };
+        if (k == 4 and n[0] > n[1]) continue; // the other's scales are too few for these columns
+        if (spoil[k]) |b| try c.flip(b[0], b[1]);
+        const got = try p.run(c.*, on, if (k == 3) m - 1 else m, 0, .bf16, k == 4);
+        defer gpa.free(got);
+        try mustCatch(want.b[m][0][0], got, name);
+        if (spoil[k]) |b| try c.flip(b[0], b[1]);
+    }
+    check.pass("LIN2_CLUSTER on = off: {s} + {s}, 1-{d} rows, BF16 and FP32, two inputs in turn, {d} repeats each, {d} broken kernels and the spoiled inputs caught", .{ names[0], names[1], lin_rows, repeats, broken.len });
+}
+
+/// A lin2 image built wrong on purpose, its functions in place of the good ones.
+const Broken = struct { name: []const u8, module: cuda.Module, f: dense.Functions };
+
+// -- MHC_PROJ_MIN_ROWS -------------------------------------------------------------------------------------------
+
+/// An mhc image built wrong on purpose: its fused coefficient kernel.
+const BrokenMhc = struct { name: []const u8, module: cuda.Module, f: cuda.Function };
+
+const Site = struct {
+    x: Buf,
+    g: Buf,
+    post: Buf,
+    comb: Buf,
+    pre: Buf,
+    fn16: Buf,
+    base: Buf,
+    scale: Buf,
+    nw: Buf,
+    part: Buf,
+    c: Buf,
+    xout: Buf,
+    out: Buf,
+    tap: Buf,
+    opre: Buf,
+    opost: Buf,
+    ocomb: Buf,
+    cnt: Buf,
+    cnt2: Buf,
+
+    fn init(c: *Ctx, comptime which: []const u8, comptime norm: []const u8) !Site {
+        const gpa = c.gpu.gpa;
+        const fb = try c.file(which ++ "_fn.bin");
+        defer gpa.free(fb);
+        const h = try gpa.alloc(u16, fb.len / 4);
+        defer gpa.free(h);
+        for (h, 0..) |*v, i| v.* = bf16(@bitCast(std.mem.readInt(u32, fb[4 * i ..][0..4], .little)));
+        const R = rows_max;
+        var s: Site = .{
+            .x = try c.normals(R * 4 * D, 0.6),
+            .g = try c.normals(2 * R * D, 0.2),
+            .post = try c.uniform(R * 4, 2.0),
+            .comb = try c.uniform(R * 16, 0.5),
+            .pre = try c.uniform(R * 4, 1.0),
+            .fn16 = try Buf.fromHost(c.gpu.d, std.mem.sliceAsBytes(h)),
+            .base = try c.load(which ++ "_base.bin"),
+            .scale = try c.load(which ++ "_scale.bin"),
+            .nw = try c.load(norm ++ ".weight.bin"),
+            .part = try c.blank(R * 4 * 40 * 32 * 4),
+            .c = try c.blank(R * D * 2),
+            .xout = try c.blank(R * 4 * D * 2),
+            .out = try c.blank(R * D * 2),
+            .tap = try c.blank(R * D * 2),
+            .opre = try c.blank(R * 4 * 4),
+            .opost = try c.blank(R * 4 * 4),
+            .ocomb = try c.blank(R * 16 * 4),
+            .cnt = try Buf.alloc(c.gpu.d, 256),
+            .cnt2 = try Buf.alloc(c.gpu.d, 256),
+        };
+        try s.cnt.fill8(0, null);
+        try s.cnt2.fill8(0, null);
+        return s;
+    }
+
+    fn deinit(s: *Site) void {
+        inline for (@typeInfo(Site).@"struct".field_names) |f| @field(s, f).free();
+    }
+
+    fn args(s: *const Site, m: usize, iters: c_int) mhc.Args {
+        return .{ .x = s.x.ptr, .xs = 4 * D, .xout = s.xout.ptr, .g = s.g.ptr, .gr = @intCast(m * D), .world = 2, .gbf16 = 1, .post = s.post.ptr, .comb = s.comb.ptr, .pre = s.pre.ptr, .@"fn" = s.fn16.ptr, .base = s.base.ptr, .scale = s.scale.ptr, .part = s.part.ptr, .c = s.c.ptr, .tap = s.tap.ptr, .ts = D, .nw = s.nw.ptr, .out = s.out.ptr, .opre = s.opre.ptr, .opost = s.opost.ptr, .ocomb = s.ocomb.ptr, .cnt = s.cnt.ptr, .R = @intCast(m), .eps = 1e-20, .hc_eps = 1e-6, .post_alpha = 2.0, .iters = iters, .spin = 8000, .@"defer" = 1 };
+    }
+
+    /// One boundary: the mixing kernel and its coefficient launch (`fused` false), or the plain one and the fused one.
+    fn run(s: *Site, c: Ctx, o: dsv41.ops.Ops, m: usize, fused: bool, iters: c_int) ![]u8 {
+        inline for (.{ "part", "c", "xout", "out", "tap", "opre", "opost", "ocomb" }) |f| try @field(s, f).fill32(nan32, null);
+        var a = s.args(m, iters);
+        if (!fused) {
+            try o.mhcBoundary(a, 0, false);
+            try o.mhcCoef(a);
+        } else {
+            a.@"defer" = 0;
+            try o.mhcBoundary(a, 3, false);
+            a.x = s.xout.ptr;
+            a.cnt = s.cnt2.ptr;
+            a.spin = 2048;
+            try o.mhcProjCoef(a);
+        }
+        return c.bytes(&.{ s.xout, s.out, s.tap, s.opre, s.opost, s.ocomb });
+    }
+};
+
+fn boundary(c: *Ctx, k: *const dsv41.Kernels, broken: []const BrokenMhc, comptime which: []const u8, comptime norm: []const u8) !void {
+    const gpa = c.gpu.gpa;
+    const o = k.others(c.stream);
+    var s = try Site.init(c, which, norm);
+    defer s.deinit();
+    var what: [160]u8 = undefined;
+    for (1..rows_max + 1) |m| {
+        const want = try s.run(c.*, o, m, false, 20);
+        defer gpa.free(want);
+        for (0..repeats) |r| {
+            const got = try s.run(c.*, o, m, true, 20);
+            defer gpa.free(got);
+            try check.sameBytes(try std.fmt.bufPrint(&what, "MHC_PROJ {s}, {d} rows, repeat {d}", .{ which, m, r }), got, want);
+        }
+        try c.zeros(s.cnt, "MHC_PROJ boundary");
+        try c.zeros(s.cnt2, "MHC_PROJ fused coefficients");
+        const f = std.mem.bytesAsSlice(f32, want[want.len - s.ocomb.len ..]);
+        for (f[0 .. 16 * m]) |v| try check.expect(std.math.isFinite(v), "{s}, {d} rows: a coefficient is not a number", .{ which, m });
+        for (f[16 * m .. 16 * rows_max]) |v| try check.expect(std.math.isNan(v), "{s}, {d} rows: a row past the window was written", .{ which, m });
+    }
+    for (broken) |b| {
+        var fns = k.ops;
+        fns.mhc_proj_coef = b.f;
+        var caught: usize = 0;
+        for (1..rows_max + 1) |m| {
+            const want = try s.run(c.*, o, m, false, 20);
+            defer gpa.free(want);
+            const got = try s.run(c.*, .{ .f = &fns, .s = o.s }, m, true, 20);
+            defer gpa.free(got);
+            caught += @intFromBool(!std.mem.eql(u8, want, got));
+            try s.cnt2.fill8(0, null); // a broken kernel may leave its counters standing
+        }
+        try check.expect(caught > 0, "{s}: a kernel built wrong gave the right bytes, so this test proves nothing about that fault", .{b.name});
+        std.debug.print("CAUGHT {s} on {s}: {d} of {d} row counts\n", .{ b.name, which, caught, rows_max });
+    }
+    const m = 5;
+    const want = try s.run(c.*, o, m, false, 20);
+    defer gpa.free(want);
+    inline for (.{ "a mixing-matrix bit", "a base bit", "a stream bit", "a row fewer", "an iteration fewer" }, 0..) |name, i| {
+        const spoil = [_]?struct { Buf, usize }{ .{ s.fn16, 2 * (4 * D * 7 + 911) + 1 }, .{ s.base, 4 * 9 + 2 }, .{ s.x, 2 * (4 * D * 4 + 123) + 1 }, null, null };
+        if (spoil[i]) |x| try c.flip(x[0], x[1]);
+        const got = try s.run(c.*, o, if (i == 3) m - 1 else m, true, if (i == 4) 1 else 20);
+        defer gpa.free(got);
+        try mustCatch(want, got, name);
+        if (spoil[i]) |x| try c.flip(x[0], x[1]);
+    }
+    check.pass("MHC_PROJ fused = separate: {s}, 1-16 rows, {d} repeats each, five spoiled runs caught", .{ which, repeats });
+}
+
+pub fn run(gpu: Gpu, k: *const dsv41.Kernels, dir: []const u8, wrong: []const [:0]const u8) !void {
+    if (dsv41.lin2_image.len == 0) return error.Lin2KernelNotBuilt;
+    const gpa = gpu.gpa;
+    var stream = try cuda.Stream.init(gpu.d, false);
+    defer stream.deinit();
+    var module = try cuda.Module.load(gpu.d, dsv41.lin2_image);
+    defer module.unload();
+    var c: Ctx = .{ .gpu = gpu, .dir = dir, .stream = stream };
+    var f_off = k.dense;
+    f_off.lin2 = try dense.Lin2.resolve(module, .{ .lanes = true, .linear = true, .pf = true });
+    var f_on = k.dense;
+    f_on.lin2 = try dense.Lin2.resolve(module, .{ .lanes = true, .linear = true, .pf = true, .cluster = true });
+    const off: dense.Ops = .{ .f = &f_off, .s = stream };
+    const on: dense.Ops = .{ .f = &f_on, .s = stream };
+
+    var lin: std.ArrayList(Broken) = .empty;
+    defer lin.deinit(gpa);
+    defer for (lin.items) |*b| b.module.unload();
+    var hc: std.ArrayList(BrokenMhc) = .empty;
+    defer hc.deinit(gpa);
+    defer for (hc.items) |*b| b.module.unload();
+    for (wrong) |path| {
+        const name = std.fs.path.basename(path);
+        const image = try std.Io.Dir.cwd().readFileAllocOptions(gpu.io, path, gpa, .limited(1 << 26), .@"8", null);
+        defer gpa.free(image);
+        const m = try cuda.Module.load(gpu.d, image);
+        if (std.mem.startsWith(u8, name, "lin2-")) {
+            var f = k.dense;
+            f.lin2 = try dense.Lin2.resolve(m, .{ .lanes = true, .linear = true, .pf = true, .cluster = true });
+            try lin.append(gpa, .{ .name = name, .module = m, .f = f });
+        } else if (std.mem.startsWith(u8, name, "mhc-")) {
+            try hc.append(gpa, .{ .name = name, .module = m, .f = try m.function(mhc.proj_coef_symbol) });
+        } else return error.UnknownImage;
+    }
+    try cluster(&c, off, on, lin.items, .{ "attn.wq_a", "attn.wkv" }, .{ 1280, 512 });
+    try cluster(&c, off, on, lin.items, .{ "ffn.shared_experts.w1", "ffn.shared_experts.w3" }, .{ 1152, 1152 });
+    try boundary(&c, k, hc.items, "hc_attn", "attn_norm");
+    try boundary(&c, k, hc.items, "hc_ffn", "ffn_norm");
+}

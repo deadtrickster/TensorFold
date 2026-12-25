@@ -8,26 +8,26 @@ const check = @import("../check.zig");
 const exl3 = dsv41.exl3;
 const Gpu = check.Gpu;
 
-const E = 384;
-const slots = 6;
-const D = 5120;
-const I = 1152;
-const widths = [_]u32{ 4, 6, 8, 10 };
+pub const E = 384;
+pub const slots = 6;
+pub const D = 5120;
+pub const I = 1152;
+pub const widths = [_]u32{ 4, 6, 8, 10 };
 
-const Rng = struct {
+pub const Rng = struct {
     s: u64,
-    fn next(r: *Rng) u64 {
+    pub fn next(r: *Rng) u64 {
         r.s ^= r.s << 13;
         r.s ^= r.s >> 7;
         r.s ^= r.s << 17;
         return r.s;
     }
-    fn unit(r: *Rng) f32 {
+    pub fn unit(r: *Rng) f32 {
         return @as(f32, @floatFromInt(r.next() >> 40)) / @as(f32, 1 << 24);
     }
 };
 
-fn halves(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, n: usize, lo: f32, hi: f32) !cuda.DeviceBuffer {
+pub fn halves(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, n: usize, lo: f32, hi: f32) !cuda.DeviceBuffer {
     const h = try gpa.alloc(f16, n);
     defer gpa.free(h);
     for (h) |*v| v.* = @floatCast(lo + (hi - lo) * rng.unit());
@@ -35,11 +35,11 @@ fn halves(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, n: usize, lo
 }
 
 /// One matrix kind's words for every expert (expert e at its own width), and the int64 pointer table.
-const Mats = struct {
+pub const Mats = struct {
     words: cuda.DeviceBuffer,
     table: cuda.DeviceBuffer,
 
-    fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, k2e: []const u32, K: usize, N: usize) !Mats {
+    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, rng: *Rng, k2e: []const u32, K: usize, N: usize) !Mats {
         var total: usize = 0;
         for (k2e) |k2| total += (K / 16) * (N / 16) * 4 * k2;
         const host = try gpa.alloc(u32, total);
@@ -56,24 +56,24 @@ const Mats = struct {
         return .{ .words = words, .table = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(tab)) };
     }
 
-    fn deinit(m: *Mats) void {
+    pub fn deinit(m: *Mats) void {
         m.words.free();
         m.table.free();
     }
 };
 
-fn median(xs: []f32) f32 {
+pub fn median(xs: []f32) f32 {
     std.mem.sort(f32, xs, {}, std.sort.asc(f32));
     return xs[xs.len / 2];
 }
 
-const Launch = struct {
+pub const Launch = struct {
     ctx: *const anyopaque,
     run: *const fn (ctx: *const anyopaque) anyerror!void,
 };
 
 /// The median ms of `reps` launches (each after its ticket's reset, inside the timing: both kernels pay it alike).
-fn timeIt(stream: cuda.Stream, d: *const cuda.Driver, ticket: cuda.DeviceBuffer, l: Launch, reps: usize) !f32 {
+pub fn timeIt(stream: cuda.Stream, d: *const cuda.Driver, ticket: cuda.DeviceBuffer, l: Launch, reps: usize) !f32 {
     var t0 = try cuda.Event.init(d, true);
     defer t0.deinit();
     var t1 = try cuda.Event.init(d, true);
@@ -95,7 +95,7 @@ fn timeIt(stream: cuda.Stream, d: *const cuda.Driver, ticket: cuda.DeviceBuffer,
     return median(ms[0..n]);
 }
 
-fn sameDevice(gpa: std.mem.Allocator, what: []const u8, a: cuda.DeviceBuffer, b: cuda.DeviceBuffer, n: usize) !void {
+pub fn sameDevice(gpa: std.mem.Allocator, what: []const u8, a: cuda.DeviceBuffer, b: cuda.DeviceBuffer, n: usize) !void {
     const x = try gpa.alloc(u8, n);
     defer gpa.free(x);
     const y = try gpa.alloc(u8, n);
@@ -103,6 +103,40 @@ fn sameDevice(gpa: std.mem.Allocator, what: []const u8, a: cuda.DeviceBuffer, b:
     try a.download(0, x);
     try b.download(0, y);
     try check.sameBytes(what, x, y);
+}
+
+/// `R` rows' picks: distinct experts a row, uniform or Zipf 0.8 (rejection over the CDF).
+pub fn routing(gpa: std.mem.Allocator, rng: *Rng, R: usize, skew: bool) ![]i32 {
+    const pick = try gpa.alloc(i32, R * slots);
+    var cdf: [E]f64 = undefined;
+    var acc: f64 = 0;
+    for (0..E) |e| {
+        acc += if (skew) 1.0 / std.math.pow(f64, @floatFromInt(e + 1), 0.8) else 1.0;
+        cdf[e] = acc;
+    }
+    for (0..R) |r| {
+        var n: usize = 0;
+        while (n < slots) {
+            const u = @as(f64, @floatFromInt(rng.next() >> 11)) / @as(f64, 1 << 53) * acc;
+            var e: usize = 0;
+            while (cdf[e] < u) e += 1;
+            const ei: i32 = @intCast(e);
+            if (std.mem.indexOfScalar(i32, pick[r * slots ..][0..n], ei) != null) continue;
+            pick[r * slots + n] = ei;
+            n += 1;
+        }
+    }
+    return pick;
+}
+
+pub fn equalDevice(gpa: std.mem.Allocator, a: cuda.DeviceBuffer, b: cuda.DeviceBuffer, n: usize) !bool {
+    const x = try gpa.alloc(u8, n);
+    defer gpa.free(x);
+    const y = try gpa.alloc(u8, n);
+    defer gpa.free(y);
+    try a.download(0, x);
+    try b.download(0, y);
+    return std.mem.eql(u8, x, y);
 }
 
 const State = struct {
@@ -143,7 +177,8 @@ fn variantName(buf: []u8, v: usize) ![]const u8 {
     return std.fmt.bufPrint(buf, "v3[{d}] tile {d},{d},{d},{d},{d} lean {d}", .{ v, x.t[0], x.t[1], x.t[2], x.t[3], x.t[4], x.lean });
 }
 
-pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?[]const u8) !void {
+/// `width_arg`: every expert at this many half bits (a pack whose layers hold one width); none: the four widths mixed.
+pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?[]const u8, width_arg: ?[]const u8) !void {
     const gpa = gpu.gpa;
     const d = gpu.d;
     var rows_list: [8]usize = undefined;
@@ -151,6 +186,8 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
     var it = std.mem.tokenizeScalar(u8, rows_arg orelse "512,1024,2048", ',');
     while (it.next()) |t| : (nrows += 1) rows_list[nrows] = try std.fmt.parseInt(usize, t, 10);
     const reps: usize = if (reps_arg) |r| try std.fmt.parseInt(usize, r, 10) else 9;
+    const one: ?u32 = if (width_arg) |w| try std.fmt.parseInt(u32, w, 10) else null;
+    if (one) |w| if (std.mem.indexOfScalar(u32, &widths, w) == null) return error.BadArgument;
     var stream = try cuda.Stream.init(d, false);
     defer stream.deinit();
     const o = k.experts(stream);
@@ -160,8 +197,8 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
     var k2g: [E]u32 = undefined;
     var k2d: [E]u32 = undefined;
     for (0..E) |e| {
-        k2g[e] = widths[e % 4];
-        k2d[e] = widths[(e / 4) % 4];
+        k2g[e] = one orelse widths[e % 4];
+        k2d[e] = one orelse widths[(e / 4) % 4];
     }
     var gate = try Mats.init(gpa, d, &rng, &k2g, D, I);
     defer gate.deinit();
@@ -181,33 +218,14 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
     defer suh_d.free();
     var svh_d = try halves(gpa, d, &rng, E * D, 0.01, 0.03);
     defer svh_d.free();
-    std.debug.print("x3gm3-bench: {d} experts, top-{d}, D {d}, I {d}, widths 4/6/8/10, {d} reps (median), {d} SMs\n", .{ E, slots, D, I, reps, k.sms });
+    std.debug.print("x3gm3-bench: {d} experts, top-{d}, D {d}, I {d}, widths {s}, {d} reps (median), {d} SMs\n", .{ E, slots, D, I, width_arg orelse "4/6/8/10", reps, k.sms });
 
     var total_v2: f64 = 0;
     var total_v3: f64 = 0;
     for ([_]bool{ false, true }) |skew| for (rows_list[0..nrows]) |R| {
         const P = R * slots;
-        // routing: distinct experts a row, uniform or Zipf 0.8 (rejection over the CDF)
-        const pick = try gpa.alloc(i32, P);
+        const pick = try routing(gpa, &rng, R, skew);
         defer gpa.free(pick);
-        var cdf: [E]f64 = undefined;
-        var acc: f64 = 0;
-        for (0..E) |e| {
-            acc += if (skew) 1.0 / std.math.pow(f64, @floatFromInt(e + 1), 0.8) else 1.0;
-            cdf[e] = acc;
-        }
-        for (0..R) |r| {
-            var n: usize = 0;
-            while (n < slots) {
-                const u = @as(f64, @floatFromInt(rng.next() >> 11)) / @as(f64, 1 << 53) * acc;
-                var e: usize = 0;
-                while (cdf[e] < u) e += 1;
-                const ei: i32 = @intCast(e);
-                if (std.mem.indexOfScalar(i32, pick[r * slots ..][0..n], ei) != null) continue;
-                pick[r * slots + n] = ei;
-                n += 1;
-            }
-        }
         var pick_d = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(pick));
         defer pick_d.free();
         const T = exl3.planPasses(P, E, 64);

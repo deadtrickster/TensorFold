@@ -273,3 +273,73 @@ test "request gaps keep the base commit's ids over random and adversarial texts"
     }
     try t.expectEqual(@as(usize, 96), cases);
 }
+
+test "TF_DSV41_TOKEN_CACHE: a growing, edited or quoting chat has a fresh tokenizer's ids, and the messages it repeats are read back" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // DeepSeek-V4.1's own shape: role words normalized, an empty normalizer sequence, three splits and byte-level BPE
+    const steps_json =
+        \\"normalizer": {"type": "Sequence", "normalizers": []}, "pre_tokenizer": {"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex": "\\p{N}{1,3}"}, "behavior": "Isolated", "invert": false}, {"type": "Split", "pattern": {"Regex": "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"}, "behavior": "Isolated", "invert": false}, {"type": "Split", "pattern": {"Regex": "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false}, {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}]}
+    ;
+    const mini = try std.Io.Dir.cwd().readFileAlloc(t.io, "zig/src/families/deepseek_v41/fixtures/serve/mini_tokenizer.json", a, .limited(1 << 20));
+    const source = try std.mem.concat(a, u8, &.{ "{", steps_json, ",", mini[std.mem.indexOfScalar(u8, mini, '{').? + 1 ..] });
+    var kept = try tok.parse(a, source);
+    defer kept.deinit();
+    kept.memo = try tok.Memo.create(a, 1 << 20);
+    kept.between = try tok.Memo.create(a, 1 << 20);
+    var fresh = try tok.parse(a, source);
+    defer fresh.deinit();
+    const marks = [_][]const u8{ "<｜User｜>", "<｜Assistant｜>" };
+    const user = kept.specialTokenId(marks[0]).?;
+    var prng = std.Random.DefaultPrng.init(1224);
+    const r = prng.random();
+    const bits = [_][]const u8{ "the court ", "shall", " 1914", "\n\n", "  ", "'s", ", ", "§ 12(b)(6)", "你好", "é", "\xf0\x9f\x99\x82", "a", "<｜User｜>", "<｜User", "｜>", ".\r\n", "\xff" };
+    var said: [24][]const u8 = undefined;
+    for (&said) |*m| {
+        var s: std.ArrayList(u8) = .empty;
+        for (0..r.intRangeAtMost(usize, 0, 60)) |_| try s.appendSlice(a, bits[r.uintLessThan(usize, bits.len)]);
+        m.* = s.items;
+    }
+    var hits: u64 = 0;
+    for (0..200) |round| {
+        // a chat of some messages; now and then one of them is changed in the middle
+        if (round % 5 == 4) {
+            const k = r.uintLessThan(usize, said.len);
+            const at = r.uintAtMost(usize, said[k].len);
+            said[k] = try std.mem.concat(a, u8, &.{ said[k][0..at], bits[r.uintLessThan(usize, bits.len)], said[k][at..] });
+        }
+        var text: std.ArrayList(u8) = .empty;
+        var spans: std.ArrayList(tok.Span) = .empty;
+        const from = r.uintLessThan(usize, 3);
+        for (said[from..r.intRangeAtMost(usize, from + 1, said.len)], 0..) |m, i| {
+            try text.appendSlice(a, marks[i % 2]);
+            if (m.len > 0) try spans.append(a, .{ text.items.len, text.items.len + m.len });
+            try text.appendSlice(a, m);
+        }
+        const before = kept.between.?.hits;
+        const got = try kept.encodeMasked(a, text.items, spans.items);
+        try t.expectEqualSlices(u32, try fresh.encodeMasked(a, text.items, spans.items), got);
+        // only the template's own role words are role tokens, a quoted one stays text
+        var roles: usize = 0;
+        for (got) |id| roles += @intFromBool(id == user);
+        try t.expectEqual((std.mem.count(u8, text.items, marks[0]) - quoted(text.items, spans.items, marks[0])), roles);
+        // the same text with every byte the template's own: another mask, the ids of its own mask
+        try t.expectEqualSlices(u32, try fresh.encodeMasked(a, text.items, &.{}), try kept.encodeMasked(a, text.items, &.{}));
+        hits += kept.between.?.hits - before;
+    }
+    try t.expect(hits > 1000);
+}
+
+/// How many `word` in `text` lie in or across a request span.
+fn quoted(text: []const u8, spans: []const tok.Span, word: []const u8) usize {
+    var n: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, text, at, word)) |i| : (at = i + word.len) {
+        for (spans) |s| if (s[0] < i + word.len and s[1] > i) {
+            n += 1;
+            break;
+        };
+    }
+    return n;
+}

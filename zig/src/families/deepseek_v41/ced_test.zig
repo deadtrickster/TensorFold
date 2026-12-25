@@ -8,9 +8,13 @@ const check = @import("calls_check.zig");
 const ced = @import("ced.zig");
 const Config = @import("config.zig").Config;
 const dspark_emit = @import("dspark_emit.zig");
+const buffers = @import("buffers.zig");
+const fwd = @import("forward.zig");
+const fp = @import("forward_prefill.zig");
 
 test {
     _ = ced;
+    _ = @import("forward_score.zig");
 }
 
 const limit: i64 = 4096;
@@ -142,6 +146,97 @@ test "CED: the encoder pass + the decoder pass are the whole segment's calls, la
     };
 }
 
+test "scored prompt: the decoder replay's own calls, each row's window its true 128 positions, then the head" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    var w = try widths(a);
+    const layers = [_]u32{ 20, 21, 22, 23, 24 };
+    for ([_]?block.Pool{ poolOf(false), poolOf(true) }) |pool| for ([_]i64{ 12, 64, ced.keep }) |n| for ([_]i64{ 0, 1000 }) |start| {
+        var o: block.Options = .{ .limit = limit, .rope_rows = limit + 2048 };
+        o.pool = pool;
+        const dec = try bp.emitReplay(a, &cfg, &w, o, &layers, n, start, .decoder);
+        const got = try @import("forward_score.zig").emit(a, &cfg, &w, o, &layers, n, start);
+        const whole = try bp.emitPrefill(a, &cfg, &w, o, &layers, n, start, true);
+        try testing.expectEqualStrings("glue.positions", got[0].name);
+        try testing.expectEqual(@as(usize, 3), got[0].args.len); // no fourth: a window reaches back 127 rows, not to R0
+        for (dec[1..], got[1..dec.len]) |x, y| try testing.expect(same(x, y));
+        // behind the replay: the calls the whole segment ends with, the head and the served logits' rounding last
+        const end = got[dec.len..];
+        try testing.expect(end.len >= 3);
+        for (whole[whole.len - end.len ..], end) |x, y| {
+            try testing.expectEqualStrings(x.name, y.name);
+            for (x.args, y.args) |p, q| {
+                // the whole segment's layer 20 site took one turn of the two coefficient sets more
+                const r = [2][]const u8{ roleOf(p.arg), roleOf(q.arg) };
+                if (std.mem.startsWith(u8, r[0], "w.c") and std.mem.startsWith(u8, r[1], "w.c")) {
+                    if (r[0].len == r[1].len and std.mem.eql(u8, r[0][4..], r[1][4..])) continue;
+                }
+                try testing.expectEqualStrings(r[0], r[1]);
+            }
+        }
+        var heads: usize = 0;
+        for (end) |c| for (c.args) |x| {
+            if (std.mem.eql(u8, roleOf(x.arg), "w.logits") and !std.mem.eql(u8, c.name, "glue.kit_logits")) heads += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), heads);
+        for (dec) |c| for (c.args) |x| try testing.expect(!std.mem.eql(u8, roleOf(x.arg), "w.logits"));
+    };
+}
+
+test "scored prompt: its segments bring every entering row to both ranks, and never run as a group" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(a);
+    const score = @import("forward_score.zig");
+    const group = @import("forward_prefill_group.zig");
+    const lim: i64 = 131072;
+    const pages = @divExact(lim, block.Pool.page);
+    const count = struct {
+        fn of(cs: []const calls.Call, name: []const u8) usize {
+            var n: usize = 0;
+            for (cs) |c| n += @intFromBool(std.mem.eql(u8, c.name, name));
+            return n;
+        }
+    }.of;
+    for ([_]u32{ 0, 1 }) |rank| for ([_]bool{ false, true }) |fused| {
+        const o: block.Options = .{ .world = 2, .rank = rank, .gm_v2 = .one, .limit = lim, .rope_rows = lim, .taps = true, .stream_rb = 2, .mhc_pf_split = true, .mhc_pf_fused = fused, .pf_attn_own = true, .pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages, .split = false } };
+        var state: fp.State = .{ .mode = .replay, .scores = true, .group = 4 };
+        var f = hostForward(a, &cfg, &w, o, &state);
+        const layers = try f.backbone(a);
+        const enc = try fp.encoderLayers(&f, layers);
+        var p: buffers.Plan = .{ .a = a };
+        try fp.planPrograms(&f, &p, 2048, layers);
+        for ([_]i64{ 2048, 2047, 1040, 624, 512, 511, 17 }) |n| for ([_]i64{ 0, 2048, 120000 }) |start| {
+            var ta = std.heap.ArenaAllocator.init(testing.allocator);
+            defer ta.deinit();
+            const b = ta.allocator();
+            const got = try bp.emitReplay(b, &cfg, &w, score.segmentOptions(o), enc, n, start, .encoder);
+            // the served segment hands the other rank 128 rows only; a scored one has mixed them all itself
+            const served = try bp.emitReplay(b, &cfg, &w, o, enc, n, start, .encoder);
+            try testing.expectEqual(@as(usize, if (n >= 512) 1 else 0), count(served, "glue.mhc_sync_tail"));
+            for ([_][]const u8{ "glue.mhc_sync_tail", "glue.mhc_swap", "glue.mhc_gather_out" }) |name| try testing.expectEqual(@as(usize, 0), count(got, name));
+            try testing.expectEqualStrings("glue.ced_stash", got[got.len - 1].name);
+            // nothing checks a buffer's end at run time: every role of it is planned at its size
+            var need: buffers.Plan = .{ .a = b };
+            try need.add(got);
+            for (need.sizes.keys(), need.sizes.values()) |role, bytes| {
+                errdefer std.debug.print("{s}: {d} bytes, planned {d} ({d} rows at {d})\n", .{ role, bytes, p.sizes.get(role) orelse 0, n, start });
+                try testing.expect((p.sizes.get(role) orelse 0) >= bytes);
+            }
+        };
+        // a group's rows would pass unscored
+        state.ws_ok = true;
+        try testing.expect(group.wants(&f, 8192) and group.next(&f, 8192) != null);
+        var pass: score.Pass = undefined;
+        state.score = &pass;
+        try testing.expect(!group.wants(&f, 8192) and group.next(&f, 8192) == null);
+    };
+}
+
 test "CED: the decoder pass needs the decoder's first layer first, the encoder ends on a kv source" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -256,5 +351,95 @@ test "CED: short decoder boundaries keep every reader on the old streams and han
             boundaries += 1;
         }
         try testing.expectEqual(2 * dec_layers.len - 1, boundaries);
+    };
+}
+
+test "CED: a rewind is the encoder pass that writes no pool row, its carries' projections and the stash kept" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    var w = try widths(a);
+    const d = try ced.decoderStart(&cfg);
+    var layers: [21]u32 = undefined;
+    for (&layers, 0..) |*l, i| l.* = @intCast(i);
+    try testing.expectEqual(layers.len, d + 1);
+    for ([_]?block.Pool{ null, poolOf(false), poolOf(true) }) |pool| for ([_]i64{ 12, 100, 624, 2048 }) |n| for ([_]i64{ 0, 1360 }) |start| {
+        var o: block.Options = .{ .limit = limit, .rope_rows = limit + 2048 };
+        o.pool = pool;
+        const enc = try bp.emitReplay(a, &cfg, &w, o, &layers, n, start, .encoder);
+        const rew = try bp.emitReplay(a, &cfg, &w, o, &layers, n, start, .rewind);
+        // the encoder's launches in its order, some left out
+        var j: usize = 0;
+        for (enc) |c| {
+            if (j < rew.len and same(c, rew[j])) j += 1;
+        }
+        try testing.expectEqual(rew.len, j);
+        try testing.expectEqualStrings("glue.ced_stash", rew[rew.len - 1].name);
+        const Count = struct { rings: usize = 0, pool: usize = 0, index: usize = 0, carries: usize = 0, cores: usize = 0 };
+        var got = [_]Count{ .{}, .{} };
+        for ([_][]const calls.Call{ enc, rew }, &got) |cs, *x| for (cs) |c| {
+            if (std.mem.eql(u8, c.name, "_kv_store")) if (named(c, "RATIO").?.i == 0) {
+                x.rings += 1;
+            } else {
+                x.pool += 1;
+            };
+            x.index += @intFromBool(std.mem.eql(u8, c.name, "_index_k") or std.mem.eql(u8, c.name, "_pool_norm"));
+            x.carries += @intFromBool(std.mem.eql(u8, c.name, "glue.proj"));
+            x.cores += @intFromBool(std.mem.eql(u8, c.name, "_fused"));
+        };
+        try testing.expect(got[0].pool == 4 and got[0].index == 8 and got[0].carries == 4);
+        try testing.expect(got[1].pool == 0 and got[1].index == 0 and got[1].carries == 3);
+        try testing.expect(got[1].rings == 20 and got[0].rings == 20 and got[1].cores == got[0].cores);
+    };
+}
+
+/// A replay-mode forward on the host: programs and plans only (no runner, no ranks).
+fn hostForward(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, state: *fp.State) fwd.Forward {
+    var f = fwd.Forward.init(a, cfg, w, o, undefined, undefined);
+    f.prefill_state = state;
+    return f;
+}
+
+test "CED: a rewind after a gated decode window reads its own Engram rows, as every prompt segment" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(a);
+    // rows past a program's cap: the first segment is refused before the runner's first call
+    var state: fp.State = .{ .mode = .replay, .ready = true };
+    var f = hostForward(a, &cfg, &w, .{ .gm_v2 = .one, .limit = 8192, .rope_rows = 8192, .prefill_rows = 4096 }, &state);
+    const ids: [4096]u32 = @splat(7);
+    f.slot.pos = 2704;
+    f.gated = true; // the answer before it ended on a window whose Engram rows came through the gate (64 rows of it)
+    f.hash_phase = .decode;
+    try testing.expectError(error.Unsupported, fp.rewind(&f, &ids));
+    try testing.expect(!f.gated); // else engram_rows copies the segment's 2,048 rows out of the gate's staging
+    try testing.expect(!f.quiet and f.hash_phase == .decode and f.window_from == null and f.slot.pending == null);
+}
+
+test "CED: the boot's buffer plan holds a rewind's programs at every start and row count" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(a);
+    const lim: i64 = 131072;
+    const pages = @divExact(lim, block.Pool.page);
+    const pool: block.Pool = .{ .comp_pages = @divExact(pages, 2) + 2, .ik_pages = pages + 1, .pts = pages, .split = true };
+    const o: block.Options = .{ .gm_v2 = .one, .limit = lim, .rope_rows = lim, .taps = true, .pool = pool, .stream_rb = 2 };
+    var state: fp.State = .{ .mode = .replay };
+    var f = hostForward(a, &cfg, &w, o, &state);
+    const layers = try f.backbone(a);
+    var p: buffers.Plan = .{ .a = a };
+    try fp.planPrograms(&f, &p, 2048, layers);
+    const enc = try fp.encoderLayers(&f, layers);
+    for ([_]i64{ 0, 16, 2704, 4752, 5376, 14096, 30000, 64016, 120016 }) |start| for ([_]i64{ 2048, 624, 33, 17 }) |n| {
+        var ta = std.heap.ArenaAllocator.init(testing.allocator);
+        defer ta.deinit();
+        var need: buffers.Plan = .{ .a = ta.allocator() };
+        try need.add(try bp.emitReplay(ta.allocator(), &cfg, &w, o, enc, n, start, .rewind));
+        for (need.sizes.keys(), need.sizes.values()) |role, bytes| try testing.expect((p.sizes.get(role) orelse 0) >= bytes);
     };
 }

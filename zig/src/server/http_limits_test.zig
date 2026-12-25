@@ -234,9 +234,29 @@ test "HTTP limits: defaults and the maximum declared body have finite total budg
     try testing.expectEqual(@as(i32, 30_000), try budget.wait(0, 120_000));
     budget.body(0, policy);
     budget.declared(body.limit, policy);
-    try testing.expectEqual(@as(i64, 542_000), budget.end);
-    try testing.expectError(error.Timeout, budget.wait(542_000, 120_000));
+    try testing.expectEqual(@as(i64, 600_000), budget.end);
+    try testing.expectError(error.Timeout, budget.wait(600_000, 120_000));
     try testing.expectEqual(@as(u32, 128), admission.default_limit);
+}
+
+test "HTTP limits: default body deadline admits a slow tailnet upload that trickles at 4 KiB/s" {
+    const length = 405_045;
+    const part = 135_015;
+    const bytes = try testing.allocator.alloc(u8, part);
+    defer testing.allocator.free(bytes);
+    @memset(bytes, 'x');
+    const fragments = [_][]const u8{ bytes, bytes, bytes };
+    const delays = [_]i32{ 32_963, 32_963, 32_963 };
+    var slow: Slow = .{ .fragments = &fragments, .delays = &delays };
+    var c = try fixed(&slow, "405045");
+    defer c.deinit();
+    defer testing.allocator.free(c.headers);
+    c.timeouts = .{ .idle_ms = 120_000, .read_ms = 120_000, .request = .{} };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try body.read(&c, arena.allocator(), body.limit);
+    try testing.expectEqual(length, result.ok.len);
+    try testing.expectEqual(@as(i64, 98_889), slow.ms);
 }
 
 test "security: one remote address holds at most its share of the connection slots" {
@@ -548,7 +568,7 @@ fn countingPrepare(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, _: u32)
     return .{ .pixels = try a.alloc(f32, 0), .gh = 1, .gw = 1, .tokens = 1, .hash = calls.* };
 }
 
-test "HTTP limits: strict decoded pixels admit exactly 32 MiPixels and refuse the third preparation" {
+test "HTTP limits: strict decoded pixels admit exactly 320 MiPixels and refuse the next preparation" {
     const name = strict_name;
     const saved = if (std.c.getenv(name)) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
     defer {
@@ -560,22 +580,22 @@ test "HTTP limits: strict decoded pixels admit exactly 32 MiPixels and refuse th
     const a = arena.allocator();
     const url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAIAAAAAgACAIAAAABmir1"; // signature and CRC-valid IHDR: 8192 x 2048
     const turn = "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"" ++ url ++ "\"}}]}";
-    const msgs = (try json.parse(a, "[" ++ turn ++ "," ++ turn ++ "," ++ turn ++ "]")).ok;
-    const ids = [_]u32{ 9, 9, 9 };
+    var msgs: [21]Value = @splat((try json.parse(a, turn)).ok);
+    const ids: [21]u32 = @splat(9);
     var calls: u32 = 0;
     var cx: Cx = .{ .a = a };
-    const v: api.Vision = .{ .ctx = &calls, .prepare = countingPrepare, .image_token = 9, .image_tokens = 64, .max_images = 4 };
+    const v: api.Vision = .{ .ctx = &calls, .prepare = countingPrepare, .image_token = 9, .image_tokens = 64, .max_images = 21 };
     for ([_]struct { strict: ?[:0]const u8, count: usize, refuse: bool }{
-        .{ .strict = "1", .count = 2, .refuse = false },
-        .{ .strict = "1", .count = 3, .refuse = true },
-        .{ .strict = null, .count = 3, .refuse = false },
+        .{ .strict = "1", .count = 20, .refuse = false },
+        .{ .strict = "1", .count = 21, .refuse = true },
+        .{ .strict = null, .count = 21, .refuse = false },
     }) |case| {
         _ = if (case.strict) |value| @import("sys").env.setenv(name, value, 1) else @import("sys").env.unsetenv(name);
         calls = 0;
-        const result = expand(v, null, MarkText.text(), &cx, .{ .array = msgs.array[0..case.count] }, ids[0..case.count], 0);
+        const result = expand(v, null, MarkText.text(), &cx, .{ .array = msgs[0..case.count] }, ids[0..case.count], 0);
         if (case.refuse) {
             try std.testing.expectError(error.Refused, result);
-            try std.testing.expectEqual(@as(u32, 2), calls);
+            try std.testing.expectEqual(@as(u32, 20), calls);
         } else {
             const x = (try result).?;
             try std.testing.expectEqual(case.count, x.images.len);

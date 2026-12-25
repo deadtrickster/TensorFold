@@ -45,7 +45,19 @@ pub fn ldSymbol(comptime nt: u32, comptime pd: u32, comptime lo: u32, comptime h
 }
 
 /// TF_DSV41_X3LD_EPI (x3ld_epi.cu): x3ld (nt 8) with the gate/up (`gu`) or down_combine (`dn` fp32, `dnb` bf16) tail.
-pub const EpiKind = enum { gu, dn, dnb };
+/// `guw`: `gu`'s bits with four columns an access and one atomic in place of two fences (TF_DSV41_X3LD_EPI_GU_WIDE).
+/// `guf`: `guw`, two tiles ahead, whose blocks without an expert fetch the down launch's start into L2 (.._GU_FILL).
+pub const EpiKind = enum {
+    gu,
+    dn,
+    dnb,
+    guw,
+    guf,
+
+    pub fn gateUp(k: EpiKind) bool {
+        return k == .gu or k == .guw or k == .guf;
+    }
+};
 pub const epi_pds = [_]u32{ 1, 2 };
 
 pub fn epiSymbol(comptime kind: EpiKind, comptime pd: u32, comptime lo: u32, comptime hi: u32) [:0]const u8 {
@@ -85,13 +97,19 @@ pub const gmK2Index = gmk.gmK2Index;
 pub const GmShape = gmk.GmShape;
 pub const v2_gu = gmk.v2_gu;
 pub const gu2_cfg = gmk.gu2_cfg;
+pub const dn2_cfg = gmk.dn2_cfg;
 pub const v2_dn = gmk.v2_dn;
 pub const gm2Shape = gmk.gm2Shape;
 pub const V3 = gmk.V3;
 pub const v3_variants = gmk.v3_variants;
 pub const gm3Symbol = gmk.gm3Symbol;
+pub const V3Pick = gmk.V3Pick;
+pub const v3_ahead = gmk.v3_ahead;
+pub const gmAhead = gmk.gmAhead;
 pub const v3Of = gmk.v3Of;
 pub const gmV3 = gmk.gmV3;
+pub const gmFp8 = gmk.gmFp8;
+pub const gmFp8Ahead = gmk.gmFp8Ahead;
 pub const v3_default = gmk.v3_default;
 pub const gmTuned2 = gmk.gmTuned2;
 pub const gm2WidthsOk = gmk.gm2WidthsOk;
@@ -111,6 +129,8 @@ pub const gmDnSymbol = gmk.gmDnSymbol;
 pub const gmDequantSymbol = gmk.gmDequantSymbol;
 pub const GmArgs = gmk.GmArgs;
 pub const gmCheck = gmk.gmCheck;
+pub const gmFp8Shape = gmk.gmFp8Shape;
+pub const GmFp8 = gmk.GmFp8;
 
 /// TF_DSV41_PF_TBO_GM_SMS (under TF_DSV41_PF_TBO): the SMs x3gm's persistent grid covers at most; 0: every SM
 pub var gm_sms_cap: usize = 0;
@@ -149,7 +169,9 @@ pub const Functions = struct {
     /// gm2_kernel at GU2 (128-member gate / up, two inputs): x3gm3.cu's instance (TF_DSV41_GM_GU2)
     gm2_gu2: Gm,
     gm3: [v3_variants.len]Gm,
-    epi: [3][epi_pds.len][ranges.len]cuda.Function, // [EpiKind][pd - 1][range]
+    epi: [4][epi_pds.len][ranges.len]cuda.Function, // [EpiKind][pd - 1][range]
+    epi_fill: [ranges.len]cuda.Function, // `guf`, pd 2
+    gm_fp8: ?GmFp8 = null,
 
     pub fn resolveBase(experts: cuda.Module) !Functions {
         var f: Functions = undefined;
@@ -165,6 +187,7 @@ pub const Functions = struct {
         f.combine = try experts.function(up_sym.combine);
         f.combine_add = try experts.function(up_sym.combine_add);
         f.down_combine = .{ try experts.function(up_sym.down_combine_f32), try experts.function(up_sym.down_combine_bf16) };
+        f.gm_fp8 = null;
         return f;
     }
 
@@ -178,9 +201,10 @@ pub const Functions = struct {
         inline for (pf_cfgs, 0..) |c, ci| inline for (ranges, 0..) |r, ri| {
             f.pf[ci][ri] = try x3pf.function(pfSymbol(c[0], c[1], r[0], r[1]));
         };
-        inline for (.{ EpiKind.gu, EpiKind.dn, EpiKind.dnb }, 0..) |kind, ki| inline for (epi_pds, 0..) |pd, pi| inline for (ranges, 0..) |r, ri| {
+        inline for (.{ EpiKind.gu, EpiKind.dn, EpiKind.dnb, EpiKind.guw }, 0..) |kind, ki| inline for (epi_pds, 0..) |pd, pi| inline for (ranges, 0..) |r, ri| {
             f.epi[ki][pi][ri] = try x3ld_epi.function(epiSymbol(kind, pd, r[0], r[1]));
         };
+        inline for (ranges, 0..) |r, ri| f.epi_fill[ri] = try x3ld_epi.function(epiSymbol(.guf, 2, r[0], r[1]));
         f.group_rot = try router_glue.function("router_group_rot");
         inline for (gm_k2s, 0..) |k2, ki| {
             inline for (.{ 1, 2 }) |xm| inline for (0..gu_tiles.len) |c| {
@@ -197,7 +221,12 @@ pub const Functions = struct {
         inline for (v3_variants, 0..) |v, i| f.gm3[i] = try gmResolve(x3gm3, gm3Symbol(v), gm2Shape(v.mats, v.xm, v.t), optin);
         f.gm_plan = try x3gm_plan.function("_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_");
         f.gm_rot = .{ .{ try x3gm.function(gm_sym.rot_bf16_1), try x3gm.function(gm_sym.rot_bf16_2) }, .{ try x3gm.function(gm_sym.rot_f16_1), try x3gm.function(gm_sym.rot_f16_2) } };
+        f.gm_fp8 = null;
         return f;
+    }
+
+    pub fn resolveFp8(f: *Functions, m: cuda.Module, optin: u32) !void {
+        f.gm_fp8 = try GmFp8.resolve(m, optin);
     }
 };
 
@@ -213,6 +242,10 @@ pub fn fitShared(f: cuda.Function, name: []const u8, bytes: u32, optin: u32) !bo
 }
 
 /// x3gm.cu launch<>'s first call: the shared memory attribute, then the CTAs an SM it allows (0: does not fit).
+pub fn gmResolvePub(m: cuda.Module, name: [:0]const u8, shape: GmShape, optin: u32) !Gm {
+    return gmResolve(m, name, shape, optin);
+}
+
 fn gmResolve(m: cuda.Module, name: [:0]const u8, shape: GmShape, optin: u32) !Gm {
     const f = try m.function(name);
     const ok = try fitShared(f, name, shape.smem, optin);
@@ -305,9 +338,22 @@ comptime {
     std.debug.assert(@sizeOf(Epi) == 88 and @offsetOf(Epi, "E") == 72);
 }
 
+/// x3ld_epi.cu's Fill (by value): the down launch `guf` reads ahead for, and how many of its column blocks.
+pub const Fill = extern struct {
+    tp: u64,
+    k2: u64,
+    K: c_int,
+    N: c_int,
+    blocks: c_int,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Fill) == 32 and @offsetOf(Fill, "K") == 16);
+}
+
 /// The ticket words a fused launch counts on (gate/up: expert x member tile x 128 columns; down: row x 128 columns).
 pub fn epiTicketWords(g: Grouped, kind: EpiKind) usize {
-    return if (kind == .gu) g.nexp * ((g.maxm + 15) / 16) * (g.N / 128) else (g.P / g.slots) * (g.N / 128);
+    return if (kind.gateUp()) g.nexp * ((g.maxm + 15) / 16) * (g.N / 128) else (g.P / g.slots) * (g.N / 128);
 }
 
 /// TF_DSV41_X3LD_EPI's checks: x3ld's at nt 8 and pd 1 / 2, plus the fused tails' shapes (down: one split).
@@ -316,7 +362,8 @@ pub fn x3ldEpiCheck(g: Grouped, kind: EpiKind, pd: u32) Error!struct { pd: usize
     const pi = std.mem.indexOfScalar(u32, &epi_pds, pd) orelse return error.Unsupported;
     if (g.N % 128 != 0 or g.slots == 0 or g.slots > 32 or g.P % g.slots != 0) return error.Shape;
     switch (kind) {
-        .gu => if (g.mats != 2) return error.Shape,
+        .gu, .guw => if (g.mats != 2) return error.Shape,
+        .guf => if (g.mats != 2 or pd != 2) return error.Shape,
         .dn, .dnb => if (g.mats != 1 or g.SK != 1) return error.Shape,
     }
     return .{ .pd = pi, .range = c.range };
@@ -336,15 +383,31 @@ pub const Ops = struct {
         try go(o.f.ld[if (probe == 3) 1 else 0][c.cfg][c.range].?, o.s, .{ g.nexp, g.N / (16 * nt), g.mats * g.SK * mt }, 128, 0, pdl, &a);
     }
 
-    /// TF_DSV41_X3LD_EPI: x3ld (nt 8) with the gateup_epilogue (`gu`) or down_combine (`dn` / `dnb`) in its tail.
+    /// TF_DSV41_X3LD_EPI: x3ld (nt 8) with the gateup_epilogue (`gu`, `guw`) or down_combine (`dn` / `dnb`) in its tail.
     pub fn x3ldEpi(o: Ops, g: Grouped, kind: EpiKind, pd: u32, epi: Epi) !void {
         const c = try x3ldEpiCheck(g, kind, pd);
-        if (epi.ticket == 0 or epi.pick == 0) return error.Shape;
+        if (epi.ticket == 0 or epi.pick == 0 or kind == .guf) return error.Shape;
         const mt = (g.maxm + 15) / 16;
         var a: cuda.Args = .{};
         g.add(&a);
         a.add(epi);
-        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.nexp, g.N / 128, g.mats * g.SK * mt }, 128, 0, false, &a);
+        const grid: [3]usize = if (kind.gateUp())
+            .{ g.N / 128, g.mats * g.SK * mt, g.nexp }
+        else
+            .{ g.nexp, g.mats * g.SK * mt, g.N / 128 };
+        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, grid, 128, 0, false, &a);
+    }
+
+    /// TF_DSV41_X3LD_EPI_GU_FILL: gate/up's `guf`, one plane of blocks more than experts; `fill` is the next down launch.
+    pub fn x3ldEpiFill(o: Ops, g: Grouped, epi: Epi, fill: Fill) !void {
+        const c = try x3ldEpiCheck(g, .guf, 2);
+        if (epi.ticket == 0 or epi.pick == 0 or fill.tp == 0 or fill.k2 == 0 or g.nexp != g.P) return error.Shape;
+        if (fill.K <= 0 or fill.K > 2048 or @rem(fill.K, 16) != 0 or fill.blocks < 1 or fill.blocks * 128 > fill.N) return error.Shape; // a thread a row of tiles
+        var a: cuda.Args = .{};
+        g.add(&a);
+        a.add(epi);
+        a.add(fill);
+        try go(o.f.epi_fill[c.range], o.s, .{ g.N / 128, g.mats * g.SK * ((g.maxm + 15) / 16), g.nexp + 1 }, 128, 0, false, &a);
     }
 
     /// x3pf (expert_prefill.grouped): the same Z, MTL member tiles a program.
@@ -384,7 +447,7 @@ pub const Ops = struct {
         a.add(int(x_stride));
         for ([_]u64{ pick, suh0, suh1, out0, out1 }) |v| a.add(v);
         for ([_]usize{ K, slots, E }) |v| a.add(int(v));
-        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, K / 128, 2 }, 32, 0, false, &a);
+        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, (K / 128 + 3) / 4, 1 }, 128, 0, false, &a);
     }
 
     /// Independent grouping/rotation CTAs share a launch, with no inter-CTA handoff. Invalid picks leave Xh untouched.
@@ -395,7 +458,7 @@ pub const Ops = struct {
         a.add(int(x_stride));
         for ([_]u64{ pick, suh0, suh1, out0, out1, uids, ucount, members }) |v| a.add(v);
         for ([_]usize{ rows, K, slots, E, maxm }) |v| a.add(int(v));
-        const tiles = rows * slots * (K / 128) * 2;
+        const tiles = rows * slots * (K / 128);
         try go(o.f.group_rot, o.s, .{ 1 + (tiles + 31) / 32, 1, 1 }, 1024, 0, false, &a);
     }
 
@@ -463,6 +526,12 @@ pub const Ops = struct {
     pub const gm3Down = gmk.gm3Down;
     pub const gmPlan = gmk.gmPlan;
     pub const gmDequant = gmk.gmDequant;
+    pub const gmRotFp8 = gmk.gmRotFp8;
+    pub const gmQuantE4m3 = gmk.gmQuantE4m3;
+    pub const gmFp8Gateup = gmk.gmFp8Gateup;
+    pub const gmFp8Down = gmk.gmFp8Down;
+    pub const gmFp8DownBf16 = gmk.gmFp8DownBf16;
+    pub const gmCombineAddBf16 = gmk.gmCombineAddBf16;
 
     pub fn gmLaunch(o: Ops, g: Gm, args: GmArgs, ticket: bool) !void {
         if (g.per_sm == 0) return error.Unsupported; // "the configuration does not fit an SM"
@@ -471,6 +540,18 @@ pub const Ops = struct {
         var a: cuda.Args = .{};
         a.add(b);
         // TF_DSV41_PF_TBO_GM_SMS: persistent CTAs on at most that many SMs; which CTA runs an item changes no bit
+        const sms = if (gm_sms_cap > 0) @min(o.sms, gm_sms_cap) else o.sms;
+        try go(g.f, o.s, .{ sms * g.per_sm, 1, 1 }, g.threads, g.smem, false, &a);
+    }
+
+    pub fn gmFp8Launch(o: Ops, g: Gm, args: GmArgs, s0: u64, s1: u64, ticket: bool) !void {
+        if (g.per_sm == 0) return error.Unsupported;
+        var b = args;
+        if (!ticket) b.ticket = 0;
+        var a: cuda.Args = .{};
+        a.add(b);
+        a.add(s0);
+        a.add(s1);
         const sms = if (gm_sms_cap > 0) @min(o.sms, gm_sms_cap) else o.sms;
         try go(g.f, o.s, .{ sms * g.per_sm, 1, 1 }, g.threads, g.smem, false, &a);
     }

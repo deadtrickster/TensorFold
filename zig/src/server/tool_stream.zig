@@ -140,6 +140,13 @@ pub const Streamer = struct {
 
     /// The deltas the reply's ``text`` (its whole answer so far) adds.
     pub fn feed(s: *Streamer, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
+        if (s.state == .dsml and out.items.len < s.dsml.emitted_end) {
+            if (s.dsml.sent > 0) s.dsml.flushed = true;
+            s.dsml.output_start = out.items.len;
+        }
+        defer if (s.state == .dsml) {
+            s.dsml.emitted_end = out.items.len;
+        };
         while (s.state != .abort) {
             const rest = text[@min(s.pos, text.len)..];
             switch (s.state) {
@@ -481,9 +488,11 @@ pub const Streamer = struct {
             .wait => return false,
             .outside => return true,
             .invalid => {
-                out.items.len = s.dsml.output_start;
-                s.index = s.dsml.index_start;
-                s.streamed = s.dsml.streamed_start;
+                out.items.len = @min(out.items.len, s.dsml.output_start);
+                if (!s.dsml.flushed) {
+                    s.index = s.dsml.index_start;
+                    s.streamed = s.dsml.streamed_start;
+                }
                 s.state = .abort;
                 return false;
             },

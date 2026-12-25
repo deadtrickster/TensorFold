@@ -327,13 +327,8 @@ pub fn Index(comptime Extra: type) type {
             const full: u32 = @intCast(prompt.len / x.page);
             var out: Look = .{};
             const r = x.by_digest.get(root(tag)) orelse return out;
-            // the deepest node on the prompt's path: each prefix of an entry's path has a node: binary search
-            var lo: u32 = 0;
-            var hi: u32 = full;
-            while (lo < hi) {
-                const mid = lo + (hi - lo + 1) / 2;
-                if (x.by_digest.contains(digests[mid - 1])) lo = mid else hi = mid - 1;
-            }
+            // the deepest node on the prompt's path
+            const lo = x.sharedPages(digests[0..full]);
             out.shared = lo * x.page;
             var n: u32 = if (lo == 0) r else x.by_digest.get(digests[lo - 1]).?;
             while (n != none) : (n = x.nodes.items[n].parent) {
@@ -363,6 +358,37 @@ pub fn Index(comptime Extra: type) type {
                 }
             }
             return out;
+        }
+
+        /// How many of a prompt's whole pages (`digests`: its chain) a stored path holds: each prefix of a path has a node.
+        pub fn sharedPages(x: *const Self, digests: []const Digest) u32 {
+            var lo: u32 = 0;
+            var hi: u32 = @intCast(digests.len);
+            while (lo < hi) {
+                const mid = lo + (hi - lo + 1) / 2;
+                if (x.by_digest.contains(digests[mid - 1])) lo = mid else hi = mid - 1;
+            }
+            return lo;
+        }
+
+        /// The nearest entry at or below the node of `digest`, the shortest one there (tier .ram: in RAM).
+        pub fn nearest(x: *Self, digest: Digest, tier: Tier) ?u32 {
+            var n = x.by_digest.get(digest) orelse return null;
+            while (n != none) {
+                var best: ?u32 = null;
+                var e = x.nodes.items[n].first_entry;
+                while (e != none) : (e = x.entries.items[e].next_at) {
+                    const en = &x.entries.items[e];
+                    if (tier == .ram and !en.ram) continue;
+                    if (best == null or en.pos < x.entries.items[best.?].pos) best = e;
+                }
+                if (best) |b| return b;
+                n = x.nodes.items[n].first_child;
+                while (n != none) : (n = x.nodes.items[n].next_sib) {
+                    if ((if (tier == .ram) x.nodes.items[n].sub_ram else x.nodes.items[n].sub_all) > 0) break;
+                }
+            }
+            return null;
         }
 
         /// A newer entry of id's chain holds every position it does (tier .ram: in RAM), so id need not be written.

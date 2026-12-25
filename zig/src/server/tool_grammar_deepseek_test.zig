@@ -100,3 +100,19 @@ test "required tools: DeepSeek grammar shaped single and parallel replies reach 
     const named = try parse.parse(a, "<｜DSML｜function_calls>" ++ now ++ "</｜DSML｜function_calls>", tools[1..], null);
     try std.testing.expectEqual(@as(usize, 1), named.calls.?.len);
 }
+
+
+test "required tools: native DeepSeek accepts stringified tool_grammar probe turn" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ds_req = @import("deepseek_request.zig");
+    var cx: errors.Cx = .{ .a = a };
+    const probe_turn = try value(a,
+        \\[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"tfprobe_fn","arguments":"{\"tfprobe_k\":\"v\"}"}}]}]
+    );
+    for (probe_turn.array) |m| try ds_req.message(&cx, m);
+    var why: template.Problem = .{};
+    const rendered = try template.render(a, probe_turn, .{ .thinking = false, .add_generation_prompt = false }, &why);
+    try std.testing.expectEqual(grammar.Style.deepseek, grammar.style(rendered).?);
+}

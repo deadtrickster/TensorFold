@@ -216,8 +216,8 @@ pub const LaneHost = struct {
         const h = self(ctx);
         var i = h.info_;
         i.prompt_cache = i.prompt_cache or h.share_store != null;
-        // Its store uses the cache key; Recall skips salted requests.
-        i.cache_salt = h.cache != null or (if (h.share_store) |x| x.salted else false);
+        // Its store uses the cache key; Recall skips salted requests. A family that keys its own store by salt has said so itself.
+        i.cache_salt = i.cache_salt or h.cache != null or (if (h.share_store) |x| x.salted else false);
         return i;
     }
 

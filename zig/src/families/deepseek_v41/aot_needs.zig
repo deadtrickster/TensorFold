@@ -11,6 +11,7 @@ const rowtab = @import("rowtab.zig");
 const rowmode = @import("rowmode.zig");
 const triton_call = @import("triton_call.zig");
 const Config = @import("config.zig").Config;
+const short_join = @import("short_join.zig");
 const ced = @import("ced.zig");
 const kvs = @import("cuda_kv.zig");
 pub const Param = struct { name: []const u8, constexpr: bool, nospec: bool, noalign: bool };
@@ -167,6 +168,8 @@ pub const Served = struct {
     graphs: graphs.Settings,
     /// TF_DSV41_PREFILL=replay: the decoder pass's programs too
     replay: bool = false,
+    /// TF_DSV41_PROMPT_LOGPROBS: and a scored prompt's (forward_score.zig)
+    scores: bool = false,
     /// TF_DSV41_PIECE_RUNS / TF_DSV41_REPLAY_RUNS (several slots, replay): the multi-segment runs' programs too
     runs: bool = false,
     replay_runs: bool = false,
@@ -180,6 +183,7 @@ pub const Served = struct {
         const knobs = @import("serve_knobs.zig");
         var o: block.Options = .{ .world = @intCast(try envInt("TF_TP_WORLD", 2)), .rank = @intCast(try envInt("TF_TP_RANK", 0)), .r1 = (try knobs.r1(&knobs.env)) };
         o.trace = (try @import("layer_hash.zig").prefixPath(knobs.env("TF_DSV41_LAYER_HASH"))) != null;
+        o.trace_upper = try knobs.layerHashUpper(&knobs.env);
         if (try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null)) |v| o.expert_topp = v;
         o.limit = try @import("sys").environment.read(i64, "TF_DSV41_CONTEXT", o.limit);
         o.rope_rows = o.limit + 2048;
@@ -190,9 +194,17 @@ pub const Served = struct {
         // TF_DSV41_PF_OVERLAP: its pieces' projections (their own row counts) where the side stream is on
         o.pf_overlap = try knobs.pfOverlap(&knobs.env);
         o.pf_overlap_site = o.pf_overlap > 0 and try knobs.pfOverlapSite(&knobs.env); // the site pieces' `_finish_k`
+        o.attn_pf_cuda = try knobs.attnPfCuda(&knobs.env); // TF_DSV41_ATTN_PF_CUDA: no `_fused` attention
+        o.attn_rms2_cuda = try knobs.attnRms2Cuda(&knobs.env); // TF_DSV41_ATTN_RMS2_CUDA: no `_rms2` in a prompt's segments
         o.stream_rb = try knobs.streamRb(&knobs.env); // TF_DSV41_STREAM_RB: the twin's variants
         o.index_bound = try knobs.indexBound(&knobs.env); // TF_DSV41_INDEX_BOUND: `_scores_b` / `_dtopk_b` variants
+        o.short_idx_skip = try knobs.shortIdxSkip(&knobs.env); // TF_DSV41_SHORT_IDX_SKIP: visible-prefix iota_vis
         o.mhc_site_rows = try knobs.mhcSiteRows(&knobs.env); // the site pieces' `_finish_k` rows
+        o.mhc_pf_fused = try knobs.mhcPfFused(&knobs.env);
+        o.mhc_pf_split = try knobs.mhcPfSplit(&knobs.env);
+        o.pf_attn_own = try knobs.pfAttnOwn(&knobs.env);
+        o.pf_router_own = try knobs.pfRouterOwn(&knobs.env);
+        if (try knobs.shortJoin(&knobs.env)) o.short_join = @min(try @import("sys").environment.read(u32, "TF_DSV41_SLOTS", 1), short_join.most);
         if (o.pf_overlap > 0) o.branches = (try @import("branches.zig").settings()).on;
         if (try knobs.indexBudget(&knobs.env)) |b| o.index_budget = b;
         // TF_DSV41_MHC_PFDEC: its norm is `_finish_k` without COEF at the windows it covers
@@ -212,6 +224,7 @@ pub const Served = struct {
             .group = try rows_mod.groupFromEnv((Config{}).dspark_block),
             .graphs = try graphs.Settings.fromEnvOr(true),
             .replay = try knobs.prefillMode(&knobs.env) == .replay,
+            .scores = try envOn("TF_DSV41_PROMPT_LOGPROBS", false),
             .runs = slots > 1 and try envOn("TF_DSV41_PIECE_RUNS", false) and try knobs.prefillMode(&knobs.env) == .replay,
             .replay_runs = slots > 1 and try envOn("TF_DSV41_REPLAY_RUNS", false) and try knobs.prefillMode(&knobs.env) == .replay,
             .images = try @import("sys").environment.read(u64, "TF_DSV41_IMAGES", 0) == 1,
@@ -296,6 +309,12 @@ fn decoderAt(ctx: *const anyopaque, a: std.mem.Allocator, end: i64) anyerror![]c
     return block_prefill.emitReplay(a, c.cfg, c.w, c.o, c.layers, c.rows, end - c.rows, .decoder);
 }
 
+/// A scored prompt's decoder pass (TF_DSV41_PROMPT_LOGPROBS): `decoderAt` with its true windows and the head.
+fn scoredAt(ctx: *const anyopaque, a: std.mem.Allocator, end: i64) anyerror![]const calls.Call {
+    const c: *const Ctx = @ptrCast(@alignCast(ctx));
+    return @import("forward_score.zig").emit(a, c.cfg, c.w, c.o, c.layers, c.rows, end - c.rows);
+}
+
 fn prefillAt(ctx: *const anyopaque, a: std.mem.Allocator, end: i64) anyerror![]const calls.Call {
     const c: *const Ctx = @ptrCast(@alignCast(ctx));
     return block_prefill.emitPrefill(a, c.cfg, c.w, c.o, c.layers, c.rows, end - c.rows, true);
@@ -324,6 +343,18 @@ fn aligned(cs: []const calls.Call) !void {
             },
             else => {},
         };
+    }
+}
+
+/// TF_DSV41_SHORT_JOIN: runs of two pieces of a class from `start`, the second at every length and the first at every residue mod 4.
+fn shortRuns(n: *Needs, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, part: block_prefill.Part, start: i64) !void {
+    for (short_join.classes, 0..) |first, c| {
+        if (part == .decoder and c > 0) break; // a tail is of the first class
+        var k = first;
+        while (k <= short_join.last(c)) : (k += 1) {
+            if (start + k > o.limit) return;
+            for (0..4) |r| try run(n, cfg, w, o, layers, part, &.{ .{ .slot = 0, .start = start, .n = first + @as(i64, @intCast(r)) }, .{ .slot = 1, .start = start, .n = k } });
+        }
     }
 }
 
@@ -413,6 +444,19 @@ pub fn enumerate(gpa: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *cons
         if (sv.slot_drafts) {
             var k: i64 = 1;
             while (k <= sv.group) : (k += 1) _ = try n.program(try dspark_emit.emitPassSlots(pb, cfg, w, sv.o, cfg.dspark_block, k, sv.slots));
+            const pf = try @import("dspark_slots.zig").portfolioFromEnv(cfg.dspark_block);
+            for (1..6) |pw| {
+                const pwu: u32 = @intCast(pw);
+                if (!pf.widths[pw] or pwu == cfg.dspark_block) continue;
+                const pwg = @import("dspark_slots.zig").narrowGroup(@intCast(sv.slots), pwu);
+                var pk: i64 = 1;
+                while (pk <= pwg) : (pk += 1) _ = try n.program(try dspark_emit.emitPassSlots(pb, cfg, w, sv.o, @intCast(pwu), pk, sv.slots));
+            }
+            if (sv.o.r1 and sv.o.format != .release_fp8 and (pf.widths[3] or cfg.dspark_block == 3)) {
+                const cg = @min(@min(@as(u32, @intCast(sv.slots)), 4), @import("dspark_slots.zig").narrowGroup(@intCast(sv.slots), 3));
+                var pk: i64 = 1;
+                while (pk <= cg) : (pk += 1) _ = try n.program(try dspark_emit.emitPassSlotsCompact(pb, cfg, w, sv.o, 3, 2, pk, sv.slots));
+            }
             // TF_DSV41_DRAFT_CHAIN's `_chain`, with and without the confidence head; WORLD x k candidates a row
             const world: i64 = sv.o.world;
             const c = world * @min(64, @divTrunc(128, world));
@@ -429,11 +473,18 @@ pub fn enumerate(gpa: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *cons
     }
 }
 
-/// The served prefill rows; under TF_DSV41_PF_4K also the forward's 2,048-row segments (piece fallback, first start).
+/// The served prefill rows; under TF_DSV41_PF_4K also the forward's 2,048-row segments (piece fallback, first start), and
+/// where a scored prompt's segments are not the served ones (TF_DSV41_MHC_PF_SPLIT), those.
 pub fn promptPasses(sv: Served) [2]?Served {
     var two = sv;
     two.o.pf4k = false;
     two.o.prefill_rows = (block.Options{}).prefill_rows;
+    if (sv.scores and sv.o.mhc_pf_split) {
+        // never both: TF_DSV41_PROMPT_LOGPROBS refuses TF_DSV41_PF_4K (serve_knobs_apply.zig)
+        two = sv;
+        two.o = @import("forward_score.zig").segmentOptions(sv.o);
+        return .{ sv, two };
+    }
     return .{ sv, if (sv.o.pf4k) two else null };
 }
 
@@ -478,6 +529,12 @@ fn prompts(gpa: std.mem.Allocator, a: std.mem.Allocator, n: *Needs, cfg: *const 
         try log.print("aot-needs: piece runs, {d} programs, {d} variants\n", .{ n.programs, n.keys.count() });
         try log.flush();
     }
+    if (sv.o.short_join > 1) {
+        const enc = layers[0 .. try ced.decoderStart(cfg) + 1];
+        for (starts.items) |s0| try shortRuns(n, cfg, w, sv.o, enc, .encoder, s0);
+        try log.print("aot-needs: short prompts together, {d} programs, {d} variants\n", .{ n.programs, n.keys.count() });
+        try log.flush();
+    }
     if (sv.images) try images(gpa, n, cfg, w, sv, layers, starts.items, log);
     // CED replay's decoder pass: n > 128 replays 127 rows ending at n - 1 (the scan), shorter ones n - 1 rows from 0
     if (sv.replay) {
@@ -490,8 +547,24 @@ fn prompts(gpa: std.mem.Allocator, a: std.mem.Allocator, n: *Needs, cfg: *const 
             defer pa.deinit();
             _ = try n.program(try block_prefill.emitReplay(pa.allocator(), cfg, w, sv.o, dec, m, 0, .decoder));
         }
+        if (sv.scores) {
+            try scan(n, .{ .ctx = &c, .emit = scoredAt }, ced.keep, sv.o.limit - 1);
+            m = 1;
+            while (m < ced.keep) : (m += 1) {
+                var pa = std.heap.ArenaAllocator.init(gpa);
+                defer pa.deinit();
+                _ = try n.program(try @import("forward_score.zig").emit(pa.allocator(), cfg, w, sv.o, dec, m, 0));
+            }
+        }
         try log.print("aot-needs: CED decoder, {d} programs, {d} variants\n", .{ n.programs, n.keys.count() });
         try log.flush();
+        if (sv.o.short_join > 1) {
+            try shortRuns(n, cfg, w, sv.o, dec, .decoder, 0);
+            const mc: MultiCtx = .{ .c = c, .first = true };
+            try scan(n, .{ .ctx = &mc, .emit = tailsAt }, ced.keep, sv.o.limit - 1);
+            try log.print("aot-needs: short prompts' tails together, {d} programs, {d} variants\n", .{ n.programs, n.keys.count() });
+            try log.flush();
+        }
         if (sv.replay_runs) {
             var k: i64 = 33;
             while (k <= ced.keep) : (k += 1) {

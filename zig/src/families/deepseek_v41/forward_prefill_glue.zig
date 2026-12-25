@@ -37,8 +37,8 @@ pub fn runPositions(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
     const m = f.multi orelse return error.BadGlue;
     const k = r.kernels.others(r.stream);
     const mpos = try r.tensorAddr(c.args[0].arg.t);
-    const pos = r.addressOf("w.pos") orelse return error.Unbound;
-    const lo = r.addressOf("w.lo") orelse return error.Unbound;
+    const pos = try r.tensorAddr(c.args[1].arg.t);
+    const lo = try r.tensorAddr(c.args[2].arg.t);
     for (m.segs, m.row0) |sg, r0| try k.positions(@intCast(sg.start), @intCast(sg.ids.len), pos, mpos + 8 * r0, lo);
 }
 
@@ -48,6 +48,10 @@ pub fn stashCopy(f: *Forward, r: *run.Runner, c: *const calls.Call, store: bool)
     if (f.pf_stash) |h| try h.run(h.ctx); // the ring holds this slot's rows (slots.zig swaps it lazily)
     const x = c.args;
     if (x.len != 2 * ced.roles.len) return error.BadGlue;
+    if (pf.state(f).score) |s| {
+        if (store) try s.copy(r, f.cfg.hidden, x, p.start, p.n, true);
+        if (s.loading) return s.copy(r, f.cfg.hidden, x, p.start, p.n, false);
+    }
     const k: u64 = @min(p.n, ced.ring);
     const a0: u64 = p.start + p.n - k;
     var sp: [2]ced.Span = undefined;
@@ -105,6 +109,9 @@ pub fn ready(f: *Forward) !void {
         const cols = h.headShard(f.comm.rank(), f.comm.world())[1] * @as(usize, f.cfg.engram_head_dim);
         _ = try grow(&f.gathered, r.d, W * 2 * rows * cols);
         for (0..h.layer_ids.len) |li| _ = try f.rows_stage[li].take(r.d, 2 * rows * cols);
+        if (f.opts.pf_group_side_engram) for (f.rows_stage_more[0 .. st.group - 1]) |*m| {
+            for (m[0..h.layer_ids.len]) |*x| _ = try x.take(r.d, 2 * rows * cols);
+        };
     }
     _ = try f.ids_stage.take(r.d, 8 * rows);
     try r.stream.synchronize();
@@ -147,9 +154,10 @@ pub fn ld(t: calls.Tensor) usize {
 pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!void {
     const f: *Forward = @ptrCast(@alignCast(ctx));
     const st = pf.state(f);
-    const pr = st.tbo orelse return glueOne(ctx, r, c);
-    // TF_DSV41_PF_TBO: the step's micro-batch (B's are the side stream's) on the forward while it runs
-    const m = if (c.side) &pr.b else &pr.a;
+    // the step's segment on the forward while it runs: TF_DSV41_PF_TBO's micro-batch (B's are the side stream's) or
+    // TF_DSV41_PF_GROUP's member
+    const b_side = st.tbo != null and c.side;
+    const m = if (st.tbo) |pr| (if (c.side) &pr.b else &pr.a) else if (st.flight) |g| &g.members[c.member] else return glueOne(ctx, r, c);
     const keep_ids = f.ids;
     const keep_pending = f.slot.pending;
     var keep_tail: Tail = .{ .len = f.slot.tail_len };
@@ -160,9 +168,9 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
     @memcpy(f.slot.tail[0..m.tail.len], m.tail.items());
     st.moe = m.moe;
     st.layer = m.layer;
-    if (c.side) std.mem.swap(longpf.State, &st.long, &st.long_b);
+    if (b_side) std.mem.swap(longpf.State, &st.long, &st.long_b);
     defer {
-        if (c.side) std.mem.swap(longpf.State, &st.long, &st.long_b);
+        if (b_side) std.mem.swap(longpf.State, &st.long, &st.long_b);
         m.moe = st.moe;
         m.layer = st.layer;
         f.ids = keep_ids;
@@ -195,15 +203,25 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
         return copy(r, buf + bytesOf(carry), try r.tensorAddr(x[1].arg.t), bytesOf(x[1].arg.t));
     }
     if (eql(u8, step, "stream_merge")) return longpf.merge(&st.long, f.gpa, r, c);
+    // TF_DSV41_INDEX_TP_SHARD: every rank's rows of a streamed selection, in rank order
+    if (eql(u8, step, "select_gather")) return f.comm.allGather(try r.tensorAddr(x[0].arg.t), try r.tensorAddr(x[1].arg.t), numel(x[0].arg.t), .i32, r.stream.handle);
     // TF_DSV41_PF_TBO: A's ratio-2 carry into the slot at its layer's end; the pair's closing join has nothing to run
     if (eql(u8, step, "copy_rows")) return copy(r, try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
     if (eql(u8, step, "tbo_join")) return;
     if (eql(u8, step, "pf_seg")) return segGlue(f, r, c);
     if (eql(u8, step, "mpositions")) return runPositions(f, r, c);
     if (eql(u8, step, "ced_stash") or eql(u8, step, "ced_load")) return stashCopy(f, r, c, eql(u8, step, "ced_stash"));
+    if (eql(u8, step, "mhc_swap")) return @import("mhc_split_glue.zig").swap(f, r, c);
+    if (eql(u8, step, "mhc_gather_out")) return @import("mhc_split_glue.zig").gatherOut(f, r, c);
+    if (eql(u8, step, "own_gather")) return @import("mhc_split_glue.zig").ownGather(f, r, c);
+    if (eql(u8, step, "mhc_sync_tail")) return @import("mhc_split_glue.zig").syncTail(f, r, c);
     if (eql(u8, step, "zeros")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
     if (eql(u8, step, "image_keep")) return (try hooks.vision()).keep(f, r, c);
-    if (eql(u8, step, "image_split") or eql(u8, step, "image_merge")) return (try hooks.vision()).split(f, r, c, eql(u8, step, "image_merge"));
+    if (eql(u8, step, "image_split") or eql(u8, step, "image_merge")) {
+        const g = @import("cuda_non_bos_guard.zig");
+        if (eql(u8, step, "image_split") and x.len > g.split_arg) try g.textPositions(f, try r.tensorAddr(x[g.split_arg].arg.t));
+        return (try hooks.vision()).split(f, r, c, eql(u8, step, "image_merge"));
+    }
     if (eql(u8, step, "gm_ticket_again")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t)); // vision.moe's text call: the same layer
     if (eql(u8, step, "cand_keys")) {
         const blocks = x[0].arg.t;

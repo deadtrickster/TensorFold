@@ -292,6 +292,19 @@ pub const Gemm = struct {
         g.* = undefined;
     }
 
+    /// How the chosen algorithm adds up an output's k terms: the parts of k, and the scheme that joins their sums.
+    pub const Split = struct { parts: c_int, scheme: c_int };
+
+    pub fn split(g: *const Gemm) Error!Split {
+        var s: Split = undefined;
+        for ([_]c_int{ algo_config_splitk, algo_config_reduction }, [_]*c_int{ &s.parts, &s.scheme }) |id, out| {
+            var written: usize = 0;
+            try g.lt.check(g.lt.api.cublasLtMatmulAlgoConfigGetAttribute(&g.algo, id, out, @sizeOf(c_int), &written), "cublasLtMatmulAlgoConfigGetAttribute");
+            if (written != @sizeOf(c_int)) return error.CublasFailed;
+        }
+        return s;
+    }
+
     /// C = alpha op(A) op(B) + beta C on `stream`, C read and written in place.
     pub fn run(g: *const Gemm, alpha: f32, a: abi.DevicePtr, b: abi.DevicePtr, beta: f32, c: abi.DevicePtr, workspace: abi.DevicePtr, workspace_len: usize, stream: abi.Stream) Error!void {
         if (workspace_len < g.workspace_need) return error.Invalid;

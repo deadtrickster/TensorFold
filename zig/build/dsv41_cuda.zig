@@ -51,18 +51,25 @@ pub fn assemble(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     @import("dsv41_draft.zig").addImportsAt(b, m, target, optimize);
     return m;
 }
-pub fn steps(b: *std.Build) void {
+/// `served`: -Dtarget, what `dsv41-test` is built for.
+pub fn steps(b: *std.Build, served: std.Build.ResolvedTarget) void {
+    const prepared_admission = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "prepared_admission_test.zig", false), .filters = &.{"prepared admission:"} }));
+    prepared_admission.setCwd(b.path("."));
+    b.step("test-dsv41-prepared-admission-host", "Prepared pack ownership through actual CUDA admission refusals").dependOn(&prepared_admission.step);
     const real = @import("dsv41_images.zig").images(b, b.option([]const u8, "dsv41-nvcc", "Optional family nvcc compiler"), b.option([]const u8, "dsv41-fatbins", "Optional complete family prebuilt image directory"));
     _ = @import("dsv41_images.zig").module(b, b.graph.host, .Debug, runtime(b, b.graph.host, false), null);
     const check_target = b.resolveTargetQuery(.{ .cpu_arch = b.graph.host.result.cpu.arch, .os_tag = .linux, .abi = .gnu });
     const heads_check = b.addExecutable(.{ .name = "tf-dsv41-prefill-heads", .root_module = module(b, check_target, "prefill_heads_check.zig", false) });
     b.step("dsv41-prefill-heads", "Build the AOT-only padded attention comparison for Linux, never run").dependOn(&b.addInstallArtifact(heads_check, .{}).step);
+    const remote_probe = b.addExecutable(.{ .name = "tf-dsv41-engram-remote", .root_module = moduleAt(b, served, .ReleaseSafe, "engram_remote_probe.zig", false) });
+    b.step("dsv41-engram-remote", "Build the Engram remote reader's probe: rows from the service against the drive's, both timed").dependOn(&b.addInstallArtifact(remote_probe, .{}).step);
     const pf_contract = b.addExecutable(.{ .name = "tf-dsv41-prefill-contract", .root_module = module(b, check_target, "prefill_contract.zig", false) });
     b.step("dsv41-prefill-contract", "Build the AOT-only prefill core contract (gates 1-4, controls) for Linux, never run").dependOn(&b.addInstallArtifact(pf_contract, .{}).step);
     const pf_contract_host = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "prefill_contract.zig", false) }));
     b.step("test-dsv41-prefill-contract-host", "The prefill core contract's registrations and controls without devices").dependOn(&pf_contract_host.step);
     b.step("test-dsv41-serve-line-host", "The DeepSeek start-up line names the resolved serving settings").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/serve_line.zig"), .target = b.graph.host }) })).step);
     const planner = module(b, b.graph.host, "cuda_test.zig", false);
+    b.top_level_steps.get("test-dsv41-non-bos-guard-host").?.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = planner, .filters = &.{ "non-BOS CUDA:", "bias 32:" } })).step);
     b.step("test-dsv41-bounds-host", "DeepSeek resource bounds and real wrapper controls without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = planner, .filters = &.{"DeepSeek bounds:"} })).step);
     const binding_tests = b.addRunArtifact(b.addTest(.{ .root_module = planner.import_table.get("dsv41_kernels").? }));
     const common_tests = b.addRunArtifact(b.addTest(.{ .root_module = planner.import_table.get("cuda").? }));
@@ -109,12 +116,12 @@ pub fn steps(b: *std.Build) void {
     const runner = b.addExecutable(.{ .name = "tf-dsv41-test", .root_module = runnerModule(b, target, runner_base.import_table.get("cuda").?, runner_base.import_table.get("dsv41_kernels").?) });
     _ = runner.getEmittedBin();
     b.step("compile-dsv41-runner", "Emit the supplied device fixture runner with nonexecuted synthetic images").dependOn(&runner.step);
-    const gpu = b.step("dsv41-test", "Install tf-dsv41-test for this host over the family images (-Ddsv41-nvcc or -Ddsv41-fatbins)");
+    const gpu = b.step("dsv41-test", "Install tf-dsv41-test for -Dtarget over the family images (-Ddsv41-nvcc or -Ddsv41-fatbins)");
     const im = real orelse return gpu.dependOn(&b.addFail("dsv41-test needs -Ddsv41-nvcc=PATH or -Ddsv41-fatbins=DIR").step);
     // the family's images only: the runner's commands launch no runtime kernels
-    const cuda = runtime(b, b.graph.host, false);
-    const dk = @import("dsv41_images.zig").module(b, b.graph.host, .Debug, cuda, im);
-    gpu.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-test", .root_module = runnerModule(b, b.graph.host, cuda, dk) }), .{}).step);
+    const cuda = runtime(b, served, false);
+    const dk = @import("dsv41_images.zig").module(b, served, .Debug, cuda, im);
+    gpu.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-test", .root_module = runnerModule(b, served, cuda, dk) }), .{}).step);
 }
 
 /// tests/cuda/dsv41_main.zig over `cuda` and `dk`, plus `tp` and the family's `partition.zig` for the exchanges.

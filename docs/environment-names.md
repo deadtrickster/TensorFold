@@ -344,13 +344,21 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ACCEPT_LOG` | tool, test | writes |
 | `TF_DSV41_ADMIT_CACHE_KEEP_GB` | tool, test | other |
 | `TF_DSV41_ADMIT_FREE_FLOOR_GIB` | tool, test | other |
+| `TF_DSV41_ADMIT_READERS` | tool, test | other |
 | `TF_DSV41_AOT_GUARD` | tool, test | other |
 | `TF_DSV41_AOT_TRACE` | tool, test | writes |
 | `TF_DSV41_ARENA` | tool, test | other |
 | `TF_DSV41_ASSETS` | tool, test | loads |
+| `TF_DSV41_ATTN_PF_CUDA` | tool, test | other |
+| `TF_DSV41_ATTN_PF_X8` | tool, test | other |
+| `TF_DSV41_ATTN_RMS2_CUDA` | tool, test | other |
 | `TF_DSV41_ATTN_ROPE` | tool, test | other |
 | `TF_DSV41_ATTN_SPLIT` | tool, test | other |
+| `TF_DSV41_ATTN_WRITE` | tool, test | other |
+| `TF_DSV41_ATTN_WRITE_FEW` | tool, test | other |
 | `TF_DSV41_BATCH_SHORT` | tool, test | other |
+| `TF_DSV41_BIAS32` | tool, test | other |
+| `TF_DSV41_BIAS32_COUNT` | tool, test | logs |
 | `TF_DSV41_BIAS_VL` | tool, test | other |
 | `TF_DSV41_BOOT_GROWTH_GIB` | tool, test | other |
 | `TF_DSV41_BOOT_MEASURED` | tool, test | other |
@@ -359,10 +367,12 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_BRANCHES_PRIO` | tool, test | other |
 | `TF_DSV41_BRANCHES_ROWS` | tool, test | other |
 | `TF_DSV41_C1_CONCAVE_COPY` | tool, test | other |
+| `TF_DSV41_CACHE_SALT` | release, tool, test | other |
 | `TF_DSV41_CALIB` | tool, test | writes |
 | `TF_DSV41_CALIB_BUDGET_MS` | tool, test | other |
 | `TF_DSV41_CALIB_CYCLE` | tool, test | other |
 | `TF_DSV41_CALIB_DEEP_REPS` | tool, test | other |
+| `TF_DSV41_CALIB_DIGEST` | tool, test | other |
 | `TF_DSV41_CALIB_DIR` | tool, test | writes, loads |
 | `TF_DSV41_CALIB_FILE` | tool, test | loads |
 | `TF_DSV41_CALIB_RECHECK` | tool, test | other |
@@ -376,6 +386,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_COPY_DRAFTER` | tool, test | other |
 | `TF_DSV41_COPY_LOGISTIC` | tool, test | other |
 | `TF_DSV41_CSA2_SGMM` | release, tool, test | other |
+| `TF_DSV41_DEBT_BOUND` | tool, test | other |
 | `TF_DSV41_DECODE_TP_LANES` | tool | other |
 | `TF_DSV41_DECODE_TP_PREFILL` | tool | other |
 | `TF_DSV41_DECODE_TP_PROF_ROWS` | tool, test | other |
@@ -398,8 +409,11 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_DRAFT_TEMP_SCALE` | tool, test | other |
 | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
 | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+| `TF_DSV41_DSPARK_WIDE_UPTO` | tool, test | other |
+| `TF_DSV41_ENDING_FIRST` | tool, test | other |
 | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
 | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
+| `TF_DSV41_ENGRAM_CPU` | tool, test | other |
 | `TF_DSV41_ENGRAM_DIR` | tool, test | loads |
 | `TF_DSV41_ENGRAM_GATE` | tool, test | other |
 | `TF_DSV41_ENGRAM_GATE_ROWS` | tool, test | other |
@@ -409,10 +423,15 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ENGRAM_QD` | tool, test | other |
 | `TF_DSV41_ENGRAM_READERS` | tool, test | other |
 | `TF_DSV41_ENGRAM_REAP_BATCH` | tool, test | other |
+| `TF_DSV41_ENGRAM_REMOTE` | tool, test | other |
+| `TF_DSV41_ENGRAM_REMOTE_LIMIT_MS` | tool, test | other |
+| `TF_DSV41_ENGRAM_REMOTE_REQUIRE` | tool, test | other |
+| `TF_DSV41_ENGRAM_SPIN_US` | tool, test | other |
 | `TF_DSV41_ENGRAM_URING` | tool, test | other |
 | `TF_DSV41_ENGRAM_VERIFY` | tool, test | other |
 | `TF_DSV41_ENGRAM_WAIT_S` | tool, test | other |
 | `TF_DSV41_ENGRAM_WARM` | tool, test | other |
+| `TF_DSV41_ENGRAM_X8` | tool, test | other |
 | `TF_DSV41_EXPERT_TOPP` | tool, test | other |
 | `TF_DSV41_EX_STACKS` | tool, test | other |
 | `TF_DSV41_FLOAT_LINEAR` | tool, test | other |
@@ -429,6 +448,9 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_FRONT_STAGE` | tool, test | other |
 | `TF_DSV41_FRONT_TIMING` | tool, test | logs |
 | `TF_DSV41_GEN_STREAMS` | tool, test | other |
+| `TF_DSV41_GM_AHEAD` | release, tool, test | other |
+| `TF_DSV41_GM_FP8_AHEAD` | release, tool, test | other |
+| `TF_DSV41_GM_FP8_WIDE` | tool, test | other |
 | `TF_DSV41_GM_GU2` | tool, test | other |
 | `TF_DSV41_GM_V2` | tool, test | other |
 | `TF_DSV41_GM_V3` | release, tool, test | other |
@@ -441,6 +463,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_GRAPH_FLOOR` | tool, test | other |
 | `TF_DSV41_GRAPH_FLOOR_GIB` | tool, test | other |
 | `TF_DSV41_GRAPH_LOG` | tool, test | logs |
+| `TF_DSV41_GRAPH_MARKS` | tool, test | other |
+| `TF_DSV41_GRAPH_PROFILE` | tool, test | writes |
 | `TF_DSV41_GRAPH_ROWS_MAX` | tool, test | other |
 | `TF_DSV41_GREEDY_GPU` | tool, test | other |
 | `TF_DSV41_HYBRID_CONTAINS` | tool, test | other |
@@ -449,6 +473,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_IMAGES` | tool, test | other |
 | `TF_DSV41_INDEX_BOUND` | tool, test | other |
 | `TF_DSV41_INDEX_BUDGET_MIB` | tool, test | other |
+| `TF_DSV41_INDEX_TP_SHARD` | tool, test | other |
+| `TF_DSV41_IX_WP_KERNEL` | tool, test | other |
 | `TF_DSV41_JOIN_DRAFTS` | tool, test | other |
 | `TF_DSV41_KV_CHECK_PARK` | tool | other |
 | `TF_DSV41_KV_CHECK_POOL_TOKENS` | tool | other |
@@ -474,6 +500,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_LANE_ALLOC` | tool, test | other |
 | `TF_DSV41_LAYERS` | tool, test | other |
 | `TF_DSV41_LAYER_HASH` | tool, test | writes-content |
+| `TF_DSV41_LAYER_HASH_UPPER` | tool, test | other |
+| `TF_DSV41_LAYER_TURNS` | tool, test | other |
 | `TF_DSV41_LIN2` | release, tool, test | other |
 | `TF_DSV41_LIN2_CLUSTER` | release, tool, test | other |
 | `TF_DSV41_LIN2_PF` | release, tool, test | other |
@@ -488,6 +516,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_MHC_DEFER` | tool, test | other |
 | `TF_DSV41_MHC_DEFER_AT` | tool, test | other |
 | `TF_DSV41_MHC_DEFER_AT_ROWS` | tool, test | other |
+| `TF_DSV41_MHC_PF_FUSED` | tool, test | other |
+| `TF_DSV41_MHC_PF_SPLIT` | tool, test | other |
 | `TF_DSV41_MHC_PFDEC` | tool, test | other |
 | `TF_DSV41_MHC_SITE_ROWS` | tool, test | other |
 | `TF_DSV41_MHC_TAIL` | tool, test | other |
@@ -497,9 +527,16 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_OWN_PREFILL` | tool, test | other |
 | `TF_DSV41_PF_4K` | tool, test | other |
 | `TF_DSV41_PF_4K_MEMORY_OK` | tool, test | other |
+| `TF_DSV41_PF_ATTN_OWN` | tool, test | other |
 | `TF_DSV41_PF_DENSE` | tool, test | other |
 | `TF_DSV41_PF_DENSE_CFG` | tool, test | other |
+| `TF_DSV41_PF_DENSE_PLAIN` | tool, test | other |
+| `TF_DSV41_PF_DENSE_JOIN` | tool, test | other |
 | `TF_DSV41_PF_DENSE_TABLE` | tool, test | loads |
+| `TF_DSV41_PF_GROUP` | tool, test | other |
+| `TF_DSV41_PF_GROUP_SIDE` | tool, test | other |
+| `TF_DSV41_PF_GROUP_COMPANY` | tool, test | other |
+| `TF_DSV41_PF_GROUP_SIDE_ENGRAM` | tool, test | other |
 | `TF_DSV41_PF_OVERLAP` | tool, test | other |
 | `TF_DSV41_PF_OVERLAP_SITE` | tool, test | other |
 | `TF_DSV41_PF_TBO` | tool, test | other |
@@ -513,6 +550,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_POOL_TOKENS` | tool, test | other |
 | `TF_DSV41_POST_BOOT_GIB` | tool, test | other |
 | `TF_DSV41_PREFETCH_AHEAD` | tool, test | other |
+| `TF_DSV41_PREFETCH_LATE` | tool, test | other |
 | `TF_DSV41_PREFILL` | tool, test | other |
 | `TF_DSV41_PREFILL_ADAPT` | tool, test | other |
 | `TF_DSV41_PREFILL_ADAPT_GIB` | tool, test | other |
@@ -524,9 +562,13 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_PREFILL_ROWS` | tool, test | other |
 | `TF_DSV41_PREFILL_SHARE` | tool, test | other |
 | `TF_DSV41_PREPARED` | tool, test | loads |
+| `TF_DSV41_PREPARED_READERS` | tool, test | other |
 | `TF_DSV41_PREPARED_VERIFY` | tool, test | other |
 | `TF_DSV41_PREPARED_WRITE` | tool, test | writes |
 | `TF_DSV41_PROFILE` | tool, test | writes |
+| `TF_DSV41_PROGRAMS_MAX` | tool, test | other |
+| `TF_DSV41_PROMPT_LOGPROBS` | release, tool, test | other |
+| `TF_DSV41_PROMPT_LOGPROBS_WRITE` | release, tool, test | other |
 | `TF_DSV41_PROMPT_PROF` | tool, test | logs |
 | `TF_DSV41_PROMPT_TAIL` | tool, test | other |
 | `TF_DSV41_PRUNE_KIT` | tool, test | other |
@@ -538,19 +580,26 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ROUND_GRAPH` | tool, test | other |
 | `TF_DSV41_ROUND_GRAPH_HEAD` | tool, test | other |
 | `TF_DSV41_ROUND_PROF` | tool, test | logs |
+| `TF_DSV41_NON_BOS_GUARD` | tool, test | other |
 | `TF_DSV41_ROUTER_GROUP_ROT` | tool, test | other |
+| `TF_DSV41_ROUTER_OWN` | tool, test | other |
+| `TF_DSV41_ROUTER_ROUND` | tool, test | other |
+| `TF_DSV41_ROUTER_WIDE` | tool, test | other |
 | `TF_DSV41_ROWS_CAP` | tool, test | other |
 | `TF_DSV41_SAMPLED_CAL` | tool, test | other |
 | `TF_DSV41_SAMPLING` | tool, test | other |
 | `TF_DSV41_SAMP_BATCH` | tool, test | other |
 | `TF_DSV41_SAMP_STATS` | tool, test | other |
 | `TF_DSV41_SCHEMA_PROMPT` | release, tool, test | other |
+| `TF_DSV41_SEARCH_FIRST` | tool, test | other |
 | `TF_DSV41_SERVE_DIP_GIB` | tool, test | other |
 | `TF_DSV41_SESSIONS` | tool, test | other |
 | `TF_DSV41_SESSION_DELTA` | tool, test | other |
 | `TF_DSV41_SESSION_DISK` | tool, test | writes-content |
 | `TF_DSV41_SESSION_DISK_GIB` | tool, test | other |
 | `TF_DSV41_SESSION_DISK_MIN` | tool, test | other |
+| `TF_DSV41_SESSION_DISK_THREAD` | tool, test | other |
+| `TF_DSV41_SESSION_MARKS` | release, tool, test | other |
 | `TF_DSV41_SESSION_RAM_MIB` | tool, test | other |
 | `TF_DSV41_SESSION_RESIDENT` | tool, test | other |
 | `TF_DSV41_SESSION_RESIDENT_GIB` | tool, test | other |
@@ -563,6 +612,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_SESSION_SLOTS_TIERS` | tool | logs |
 | `TF_DSV41_SESSION_SLOTS_TURNS` | tool | other |
 | `TF_DSV41_SESSION_STAGING_MIB` | tool, test | other |
+| `TF_DSV41_SHORT_JOIN` | tool, test | other |
 | `TF_DSV41_SLOTS` | tool, test | other |
 | `TF_DSV41_SLOT_DRAFTS` | tool, test | other |
 | `TF_DSV41_SLOT_DRAFT_GROUP` | tool, test | other |
@@ -576,6 +626,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_STREAM_RB` | tool, test | other |
 | `TF_DSV41_SYNC_EACH` | tool, test | other |
 | `TF_DSV41_TAIL_JOIN` | tool, test | other |
+| `TF_DSV41_TOKEN_CACHE` | release, tool, test | other |
 | `TF_DSV41_TOOL_GRAMMAR` | release, tool, test | other |
 | `TF_DSV41_TRACE_TOKENS` | tool, test | writes-content |
 | `TF_DSV41_TREE` | tool, test | other |
@@ -584,6 +635,9 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_TREE_ROWS` | tool, test | other |
 | `TF_DSV41_WIN_PROF` | tool, test | logs |
 | `TF_DSV41_X3LD_EPI` | tool, test | other |
+| `TF_DSV41_X3LD_EPI_GU_FILL` | tool, test | other |
+| `TF_DSV41_X3LD_EPI_GU_WIDE` | tool, test | other |
+| `TF_DSV41_X3LD_EPI_PD_GU` | tool, test | other |
 | `TF_EDIT_CACHE` | release, tool, test | other |
 | `TF_ERNIE55_HEAD_HALVES` | release, tool, test | other |
 | `TF_ERNIE55_PDL` | release, tool, test | other |
@@ -1015,6 +1069,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_TP_DEVICE` | release, tool, test | other |
 | `TF_TP_FAILFAST` | release, tool, test | other |
 | `TF_TP_FAILFAST_GRACE_S` | release, tool, test | other |
+| `TF_TP_FATE_THREADS` | release, tool, test | other |
 | `TF_TP_HOST_SYNC` | release, tool, test | other |
 | `TF_TP_INBOX` | release, tool, test | other |
 | `TF_TP_KERNEL_IMAGE` | release, tool, test | loads |
@@ -1027,6 +1082,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_TP_MAILBOX_TIMEOUT_S` | release, tool, test | other |
 | `TF_TP_MASTER` | release, tool, test | other |
 | `TF_TP_PEER_MEM_S` | release, tool, test | other |
+| `TF_TP_PLAN_DRAW` | release, tool, test | other |
 | `TF_TP_PLAN_LINK` | release, tool, test | other |
 | `TF_TP_PLAN_PIN` | release, tool, test | other |
 | `TF_TP_PLAN_PORT` | release, tool, test | other |
@@ -1046,6 +1102,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_TP_ROCE_RELAY_MAX_KB` | release, tool, test | other |
 | `TF_TP_ROCE_STAGGER_NS` | release, tool, test | other |
 | `TF_TP_ROCE_TC` | release, tool, test | other |
+| `TF_TP_ROCE_TRACE` | release, tool, test | other |
 | `TF_TP_ROCE_WIRE` | release, tool, test | other |
 | `TF_TP_STATS` | release, tool, test | logs |
 | `TF_TP_TRACE` | release, tool, test | logs |

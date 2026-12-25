@@ -130,6 +130,9 @@ test "the depth's knobs read as Python's" {
     Env.pairs = &.{ .{ "TF_DSV41_DEPTH", "static" }, .{ "TF_DSV41_DRAFT_SKIP", "off" }, .{ "TF_DSV41_DEPTH_JOINT", "2" }, .{ "TF_DSV41_DEPTH_FAIR", "1.5" }, .{ "TF_DSV41_GRAPH_ROWS_MAX", "32" } };
     const s = try calib_env.depthSettings(&Env.get);
     try std.testing.expect(s.mode == .static and s.cap == 3 and !s.skip and s.joint == 2 and s.fair == 1.5 and s.max_rows == 32);
+    try std.testing.expect(d.wide_upto == 0 and s.wide_upto == 0);
+    Env.pairs = &.{.{ "TF_DSV41_DSPARK_WIDE_UPTO", "2" }};
+    try std.testing.expectEqual(@as(u32, 2), (try calib_env.depthSettings(&Env.get)).wide_upto);
     Env.pairs = &.{.{ "TF_DSV41_DRAFT_DEPTH", "16" }};
     try std.testing.expectError(error.InvalidEnvironment, calib_env.depthSettings(&Env.get));
     Env.pairs = &.{.{ "TF_DSV41_DEPTH_JOINT", "3" }};
@@ -213,4 +216,31 @@ test "TF_DSV41_CALIB=measure / zig: the engine measures; a stored Zig table is r
     var other = try calib_env.load(gpa, io, .{ .mode = "zig", .dir = root }, .{ .slots = 4, .world = 1, .dspark = true }, 64);
     defer other.deinit(gpa);
     try std.testing.expectEqual(calib_env.Source.measure, other.source);
+}
+
+test "TF_DSV41_CALIB=measure with TF_DSV41_CALIB_FILE: the named table prices, a missing or broken one ends the start" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const root = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const want: calib_env.Shape = .{ .slots = 4, .world = 2, .dspark = true };
+    var by: [costs_mod.max_draft_widths][costs_mod.max_draft_slots]f64 = @splat(@splat(0.0));
+    by[3] = .{ 3.07, 3.72, 4.17, 4.85 };
+    var verify = [_]f64{ 22.7, 26.2 };
+    const c: costs_mod.Costs = .{ .verify = &verify, .draft = 3.07, .slot = 5.21, .draft_by_w = by };
+    const path = try calib_env.store(gpa, io, root, want, c, .{ .method = .{}, .seconds = 1.0, .kept = &.{ 22.7, 26.2 }, .tokens = 220 }, 1_791_504_000);
+    defer gpa.free(path);
+    // still a start that measures, whatever file is named
+    var m = try calib_env.load(gpa, io, .{ .mode = "measure", .dir = root, .file = path }, want, 64);
+    defer m.deinit(gpa);
+    try std.testing.expectEqual(calib_env.Source.measure, m.source);
+    var n = (try calib_env.fixedTable(gpa, io, .{ .mode = "measure", .dir = root, .file = path })).?;
+    defer n.deinit(gpa);
+    try std.testing.expectEqual(@as(f64, 3.07), n.costs.draft);
+    try std.testing.expectEqualSlices(f64, &.{ 22.7, 26.2 }, n.costs.verify);
+    try std.testing.expectEqualSlices(f64, &.{ 3.07, 3.72, 4.17, 4.85 }, &n.costs.draft_by_w[3]);
+    try std.testing.expectEqualStrings(path, n.path.?);
+    try std.testing.expect((try calib_env.fixedTable(gpa, io, .{ .mode = "measure", .dir = root })) == null);
+    try std.testing.expect((try calib_env.fixedTable(gpa, io, .{ .mode = "measure", .file = "  " })) == null);
+    try std.testing.expectError(error.FileNotFound, calib_env.fixedTable(gpa, io, .{ .file = "no-such-table.json" }));
 }

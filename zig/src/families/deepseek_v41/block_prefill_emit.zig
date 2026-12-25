@@ -6,6 +6,7 @@ const block = @import("block.zig");
 const config = @import("config.zig");
 const ced = @import("ced.zig");
 const prefill = @import("block_prefill.zig");
+const short_join = @import("short_join.zig");
 const Config = config.Config;
 const E = prefill.E;
 const Arg = calls.Arg;
@@ -37,8 +38,11 @@ pub fn emitMulti(a: std.mem.Allocator, cfg: *const Config, w: *const block.Width
         cnt = std.mem.alignForward(i64, cnt + sp.n, 4);
     }
     if (total > o.prefill_rows or total > rowsCap(o)) return error.Unsupported;
-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = total, .start = spans[0].start };
-    var s: Seg = .{ .e = &e, .staged = false, .ring = 0, .part = part, .multi = spans };
+    // TF_DSV41_SHORT_JOIN: pieces of one class, and the kernels a piece of it gets alone
+    const like: i64 = if (o.short_join > 0) try short_join.like(spans) else 0;
+    if (like > 0 and (o.format != .exl3 or spans.len > @min(short_join.most, o.short_join))) return error.Unsupported;
+    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = total, .start = spans[0].start, .like = like };
+    var s: Seg = .{ .e = &e, .staged = false, .ring = 0, .part = part, .multi = spans, .like = like };
     s.setRing();
     try s.run(layers, false);
     return e.out.items;
@@ -69,10 +73,55 @@ pub fn planRuns(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths
     return out;
 }
 
+/// TF_DSV41_SHORT_JOIN: the largest runs of each class for the buffer plan: `enc`'s, and with `dec` the tails'.
+pub fn planShort(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, rows: i64, part: Part) !std.ArrayList([]const calls.Call) {
+    var out: std.ArrayList([]const calls.Call) = .empty;
+    // a tail is at most ced.keep rows: the first class
+    const n_classes: usize = if (part == .decoder) 1 else short_join.classes.len;
+    for (0..n_classes) |c| for ([_]bool{ false, true }) |padded| {
+        var ns: [short_join.most]i64 = undefined;
+        const run = short_join.largest(c, o.short_join, rows, padded, &ns);
+        var spans: [short_join.most]Span = undefined;
+        for (run, spans[0..run.len], 0..) |n, *sp, i| sp.* = .{ .slot = @intCast(i), .start = 0, .n = n };
+        if (run.len > 1) try out.append(a, try emitMulti(a, cfg, w, o, layers, spans[0..run.len], part));
+    };
+    return out;
+}
+
+/// TF_DSV41_ROUTER_OWN: a plan made for pictures (both biases, every row routed whole) does not name what a split text segment
+/// routes into: the text segment's options when `o` is such a plan's, else null.
+pub fn splitText(o: block.Options) ?block.Options {
+    if (!o.mhc_pf_split or !o.pf_router_own or o.image_rows == 0) return null;
+    var text = o;
+    text.image_rows = 0;
+    text.image_keep = false;
+    return text;
+}
+
+/// The encoder programs whose buffers a split or fused segment of `rows` does not name, for the buffer plan: the longest
+/// segment that TF_DSV41_MHC_PF_SPLIT and _FUSED leave as it was, a rewind of `rows`, which is never split, and `splitText`'s.
+pub fn planUnsplit(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, enc: []const u32, rows: i64) !std.ArrayList([]const calls.Call) {
+    var out: std.ArrayList([]const calls.Call) = .empty;
+    if (o.mhc_pf_split) {
+        const below = @import("mhc_split.zig").min_rows - 1;
+        if (below < rows) try out.append(a, try emitReplay(a, cfg, w, o, enc, below, 0, .encoder));
+        try out.append(a, try emitReplay(a, cfg, w, o, enc, rows, 0, .rewind));
+    }
+    if (o.mhc_pf_fused and prefill.pf_rows - 1 < rows) try out.append(a, try emitReplay(a, cfg, w, o, enc, prefill.pf_rows - 1, 0, .encoder));
+    if (splitText(o)) |text| try out.append(a, try emitReplay(a, cfg, w, text, enc, rows, 0, .encoder));
+    return out;
+}
+
 /// CED replay's programs (TF_DSV41_PREFILL=replay), `n` rows from `start`: `.encoder` or `.decoder` (see ced.zig).
 pub fn emitReplay(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, part: Part) ![]calls.Call {
     if (layers.len == 0) return error.Unsupported;
     return emitPart(a, cfg, w, o, layers, n, start, part == .whole, part);
+}
+
+/// CED's decoder replay with the final norm and the head over every row (a scored prompt: forward_score.zig).
+pub fn emitDecoderHead(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64) ![]calls.Call {
+    if (layers.len == 0) return error.Unsupported;
+    return emitPart(a, cfg, w, o, layers, n, start, true, .decoder);
 }
 
 /// The calls of a prefill segment of `n` rows from `start` over `layers`, plus final norm + head when `head`.
@@ -81,7 +130,12 @@ pub fn emitPrefill(a: std.mem.Allocator, cfg: *const Config, w: *const block.Wid
 }
 
 fn emitPart(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, head: bool, part: Part) ![]calls.Call {
-    return emitMarked(a, cfg, w, o, layers, n, start, head, part, null);
+    return emitMarked(a, cfg, w, o, layers, n, start, head, part, null, null);
+}
+
+/// A CED encoder segment as member `m` of a group (block_prefill_group.zig): its routed experts left out, the cuts noted.
+pub fn emitMember(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, m: *@import("block_prefill_group.zig").Member) ![]calls.Call {
+    return emitMarked(a, cfg, w, o, layers, n, start, false, .encoder, null, m);
 }
 
 pub const tbo_min: i64 = 512; // TF_DSV41_PF_TBO: micro-batches of at least this many rows (smaller run alone)
@@ -160,8 +214,8 @@ pub fn emitTbo(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths,
     if (o.pool) |pl| if (pl.split) return error.Unsupported;
     var ma: std.ArrayList(usize) = .empty;
     var mb: std.ArrayList(usize) = .empty;
-    const pa = try emitMarked(a, cfg, w, o, layers, na, start, false, .encoder, &ma);
-    const pb = try emitMarked(a, cfg, w, o, layers, nb, start + na, false, .encoder, &mb);
+    const pa = try emitMarked(a, cfg, w, o, layers, na, start, false, .encoder, &ma, null);
+    const pb = try emitMarked(a, cfg, w, o, layers, nb, start + na, false, .encoder, &mb, null);
     if (ma.items.len != mb.items.len) return error.Unsupported;
     // the phases: alternating attention / MoE parts, the last the encoder's end (D's site + compressor)
     const nph = ma.items.len + 1;
@@ -218,9 +272,9 @@ pub fn emitTbo(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths,
     return out.items;
 }
 
-fn emitMarked(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, head: bool, part: Part, marks: ?*std.ArrayList(usize)) ![]calls.Call {
+fn emitMarked(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, head: bool, part: Part, marks: ?*std.ArrayList(usize), member: ?*@import("block_prefill_group.zig").Member) ![]calls.Call {
     if (n < 1 or n > o.prefill_rows or n > rowsCap(o)) return error.Unsupported;
-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = start, .marks = marks };
+    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = start, .marks = marks, .member = member };
     const W: i64 = cfg.window;
     // forward.staging: the slot's ring holds 2 x window rows; a longer segment goes through the staging ring
     const staged = n + W - 1 > 2 * W;

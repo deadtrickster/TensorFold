@@ -9,6 +9,7 @@ const rv = @import("roce_verbs.zig");
 const shm = @import("roce_shm.zig");
 const guard = @import("roce_guard.zig");
 const HostRegister = @import("mailbox.zig").HostRegister;
+const Trace = @import("roce_trace.zig").Trace;
 const posix = std.posix;
 const DevicePtr = collective.DevicePtr;
 const DType = collective.DType;
@@ -75,6 +76,8 @@ pub const Options = struct {
     fast: u32 = 0,
     /// TF_TP_ROCE_BLOCKS: the largest grid (config.roce_blocks)
     blocks: u32 = 16,
+    /// TF_TP_ROCE_TRACE: the proxy records every exchange's times here (roce_trace.zig; null: no clock is read)
+    trace: ?Trace = null,
     /// The shm wire's stripes, as HCAs: its posts take the verbs wire's split and bounds.
     shm_stripes: u32 = 1,
     /// Tests: sees every shm post's stripes before the copy.
@@ -132,7 +135,10 @@ pub const Roce = struct {
     // the proxy thread
     thread: ?std.Thread = null,
     running: std.atomic.Value(bool) = .init(false),
+    proxy_alive: std.atomic.Value(bool) = .init(false),
     last_seq: u32 = 0,
+    /// TF_TP_ROCE_TRACE: the proxy thread's alone once it runs
+    trace: ?Trace = null,
     err_buf: [160]u8 = undefined,
     err_len: usize = 0,
     // host emulation of the kernel's side (tests)
@@ -151,7 +157,7 @@ pub const Roce = struct {
         const len = regionBytes(slot);
         const r = try std.heap.page_allocator.create(Roce);
         errdefer std.heap.page_allocator.destroy(r);
-        r.* = .{ .me = b.rank, .slot_bytes = slot, .timeout_ns = o.timeout_ns, .fast = o.fast, .max_grid = o.blocks, .region = undefined, .mapping = undefined, .wire = undefined, .cpu = o.cpu };
+        r.* = .{ .me = b.rank, .slot_bytes = slot, .timeout_ns = o.timeout_ns, .fast = o.fast, .max_grid = o.blocks, .region = undefined, .mapping = undefined, .wire = undefined, .cpu = o.cpu, .trace = o.trace };
         // 1. the regions and the wire, each rank alone; every rank learns whether all did
         const ok = r.openWire(b, o, len) catch |e| blk: {
             log.warn("[tensorfold] tp roce: rank {d} setup failed: {t}", .{ b.rank, e });
@@ -179,8 +185,14 @@ pub const Roce = struct {
                 return error.RoceUnavailable;
             }
         }
+        if (r.wire == .verbs) r.wire.verbs.abort_flag = &r.aborted;
         r.running.store(true, .release);
-        r.thread = try std.Thread.spawn(.{}, proxyLoop, .{r});
+        r.proxy_alive.store(true, .release);
+        r.thread = std.Thread.spawn(.{}, proxyLoop, .{r}) catch |err| {
+            r.proxy_alive.store(false, .release);
+            r.running.store(false, .release);
+            return err;
+        };
         try b.agree("proxy", "RoCE proxy start");
         return r;
     }
@@ -273,6 +285,8 @@ pub const Roce = struct {
         r.word(w_abort).store(1, .release);
         r.running.store(false, .release);
         if (r.thread) |t| t.join();
+        if (r.trace) |*t| t.deinit();
+        r.trace = null;
         const quiet = r.quiesce();
         if (was_failed or !quiet) {
             const why = if (was_failed) "failed" else "did not quiesce";
@@ -351,10 +365,18 @@ pub const Roce = struct {
 
     /// The proxy loop: spin on the doorbell, post each new sequence (at most two pending), reap while idle, then nap.
     fn proxyLoop(r: *Roce) void {
+        defer r.proxy_alive.store(false, .release);
         if (r.cpu) |cpu| pin(cpu);
+        const flags = r.flagWords();
+        // the last op's words, whichever way the loop ends: a stop, an abort or a failure
+        defer if (r.trace) |*t| t.poll(&flags, r.word(w_completed).load(.acquire), sock.nowNs);
         var idle: u64 = 0;
-        while (r.running.load(.monotonic)) {
-            if (r.word(w_abort).load(.monotonic) != 0) return;
+        while (r.running.load(.acquire)) {
+            if (r.aborted.load(.acquire) or r.word(w_abort).load(.acquire) != 0) {
+                r.halt();
+                return;
+            }
+            if (r.trace) |*t| t.poll(&flags, r.word(w_completed).load(.acquire), sock.nowNs);
             const seq = r.word(w_seq).load(.acquire);
             if (seq == r.last_seq) {
                 idle += 1;
@@ -363,6 +385,10 @@ pub const Roce = struct {
                 continue;
             }
             idle = 0;
+            const door: u64 = if (r.trace != null) sock.nowNs() else 0;
+            // this doorbell means the op before is copied out, so its flags are here; the peer cannot write that slot
+            // again until the post below: the last sure look at them, however long this thread was off its core
+            if (r.trace) |*t| t.poll(&flags, r.word(w_completed).load(.acquire), sock.nowNs);
             var pending = seq -% r.last_seq;
             if (pending > 2) return r.fail("doorbell skipped {d} ops (posted {d}, now {d})", .{ pending, r.last_seq, seq });
             var s = r.last_seq +% 1;
@@ -374,9 +400,19 @@ pub const Roce = struct {
                 if (padded == 0 or padded % 16 != 0 or padded > r.slot_bytes) return r.fail("op {d} of {d} bytes", .{ s, padded });
                 r.wire.post(s & 1, s, padded) catch |e| return r.fail("post of op {d}: {t}", .{ s, e });
                 r.last_seq = s;
+                if (r.trace) |*t| t.begin(s, padded, guard.activeHcas(r.wire.hcas(), padded), if (s == seq) door else 0, sock.nowNs());
             }
             r.wire.reap() catch |e| return r.fail("completion: {t}", .{e});
         }
+    }
+
+    /// The flag words the peer's HCAs write, [slot][HCA] (TF_TP_ROCE_TRACE reads them beside the kernel).
+    fn flagWords(r: *const Roce) [2][2]*const std.atomic.Value(u32) {
+        var out: [2][2]*const std.atomic.Value(u32) = undefined;
+        for (&out, 0..) |*slot, s| for (slot, 0..) |*w, h| {
+            w.* = @ptrCast(@alignCast(r.region[flag_off + (2 * s + h) * flag_stride ..].ptr));
+        };
+        return out;
     }
 
     pub fn fits(r: *const Roce, n: usize) bool {
@@ -388,7 +424,7 @@ pub const Roce = struct {
     }
 
     fn launchAt(r: *Roce, mode: Mode, in: DevicePtr, out: DevicePtr, n: usize, lens: DevicePtr, chunk: u64, stream: collective.Stream) Error!void {
-        if (r.aborted.load(.acquire)) return error.Aborted;
+        if (r.failed()) try r.check();
         if (n > r.slot_bytes and (lens == 0 or !r.chunk_abi)) return error.Unsupported;
         if (n == 0) return;
         const d = r.d orelse return error.Unsupported;
@@ -448,10 +484,11 @@ pub const Roce = struct {
     }
 
     /// Ends this rank's waits and the proxy (the peer learns through the fate channel and aborts its own).
+    /// When the proxy thread owns thread-domain QPs/CQs, it performs `halt()` on exit to preserve single-thread ownership.
     pub fn abort(r: *Roce) void {
         r.aborted.store(true, .release);
         r.word(w_abort).store(1, .release);
-        r.halt();
+        if (!r.proxy_alive.load(.acquire)) r.halt();
     }
 
     pub fn check(r: *Roce) Error!void {
@@ -515,6 +552,7 @@ pub const Roce = struct {
         }
         @memcpy(out[(1 - r.me) * n + off ..][0..theirs], r.region[send_off + 2 * r.slot_bytes + slot * r.slot_bytes ..][0..theirs]);
         r.host_epoch = seq;
+        r.word(w_completed).store(seq, .release); // tp_roce's last write of an op
     }
 };
 
@@ -523,4 +561,30 @@ fn pin(cpu: u32) void {
     var set: std.os.linux.cpu_set_t = @splat(0);
     set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
     std.os.linux.sched_setaffinity(0, &set) catch log.warn("tp roce: could not pin the proxy to CPU {d}", .{cpu});
+}
+
+test "roce launch: a failed or poisoned transport refuses new launches instead of issuing silent no-ops" {
+    const t = std.testing;
+    const slot = 4096;
+    const region = try t.allocator.alignedAlloc(u8, .fromByteUnits(page), Roce.regionBytes(slot));
+    defer t.allocator.free(region);
+    @memset(region, 0);
+    var r: Roce = undefined;
+    r.me = 0;
+    r.slot_bytes = slot;
+    r.region = region;
+    r.d = null;
+    r.last_seq = 0;
+    r.aborted = .init(false);
+    // Healthy host-only transport reaches the missing-device check; poisoned or failed transports fail before launch.
+    try t.expectError(error.Unsupported, r.allGatherBytes(0, 0, 4, null));
+    r.word(w_failed + 1).store(1, .release);
+    r.word(w_failed).store(1, .release);
+    try t.expectError(error.PeerFailed, r.allGatherBytes(0, 0, 4, null));
+    r.word(w_failed).store(0, .release);
+    r.word(w_proxy_failed).store(1, .release);
+    try t.expectError(error.BackendFailed, r.allGatherBytes(0, 0, 4, null));
+    r.word(w_proxy_failed).store(0, .release);
+    r.aborted.store(true, .release);
+    try t.expectError(error.Aborted, r.allGatherBytes(0, 0, 4, null));
 }

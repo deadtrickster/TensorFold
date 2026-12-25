@@ -14,6 +14,10 @@ test {
     _ = @import("slot_transactions_test.zig");
     inline for (.{ @import("target.zig").GpuTarget, @import("batch.zig").Batch, @import("sampling_gpu.zig").GpuSampler, @import("grammar_gpu.zig").Masks, @import("sampling_dev.zig").Gpu, @import("dspark_gpu.zig").GpuPass, @import("dspark_slots.zig").SlotPass, @import("dspark_dev.zig").Dev, @import("sched_host.zig"), @import("phases_timed.zig"), @import("profile.zig"), @import("aot_needs.zig") }) |m| std.testing.refAllDecls(m);
     _ = @import("rows_test.zig");
+    _ = @import("program_test.zig");
+    _ = @import("marks.zig");
+    _ = @import("graph_prof.zig");
+    _ = @import("calib_digest.zig");
     _ = @import("slot_drafts_test.zig");
     _ = @import("slot_drafts_chain_test.zig");
     _ = @import("multi_test.zig");
@@ -52,9 +56,11 @@ test {
 }
 
 test {
+    _ = @import("session_jobs_test.zig");
     _ = @import("session_restore_test.zig");
     _ = @import("session_codec_test.zig");
     _ = @import("session_protocol.zig");
+    _ = @import("rank_shared.zig");
 }
 
 test "slide admission: DeepSeek refuses before assets or checkpoint access" {

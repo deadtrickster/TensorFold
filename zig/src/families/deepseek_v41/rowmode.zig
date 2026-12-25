@@ -42,7 +42,11 @@ pub const Rewriter = struct {
     /// The rows a call's POS names: a row block's, else the program's.
     fn rowsOf(w: *const Rewriter, args: []const calls.Named) Block {
         const p = find(args, "POS") orelse return .{ .a = 0, .n = w.R };
-        const role = switch (args[p].arg) {
+        return w.blockOf(args[p].arg);
+    }
+
+    fn blockOf(w: *const Rewriter, pos: Arg) Block {
+        const role = switch (pos) {
             .t => |t| switch (t.role) {
                 .buf => |b| b,
                 else => null,
@@ -106,7 +110,7 @@ pub const Rewriter = struct {
                 if (b.a < 0 or b.n < 1 or b.a + b.n > w.R) return error.BadCall;
                 try w.blocks.put(w.a, args[0].arg.t.role.buf, b);
             }
-            if (eq(c.name, "glue.counts")) {
+            if (eq(c.name, "glue.counts") or eq(c.name, "glue.iota_vis")) {
                 // [sel, counts, positions int64 [R], ratio]: each row's own position
                 if (args.len != 4) return error.BadCall;
                 args[2].arg = w.col(.pos);
@@ -114,6 +118,10 @@ pub const Rewriter = struct {
             return out;
         }
         if (c.triton) return w.triton(out);
+        if (eq(c.name, "tf_dsv41_router_gemv_v2.route_guard")) {
+            args[@import("cuda_non_bos_guard.zig").position_arg].arg = w.col(.pos);
+            return out;
+        }
         if (eq(c.name, "tf_dsv41_kv_glue_v1.norm_store")) {
             if (args.len != 15) return error.BadCall;
             args[5].arg = w.col(.pos);
@@ -131,7 +139,8 @@ pub const Rewriter = struct {
         }
         if (eq(c.name, "tf_dsv41_attn_cuda_v1.topk") or eq(c.name, "tf_dsv41_topk_b_v1.topk")) {
             if (args.len < 22) return error.BadCall;
-            args[17].arg = w.col(.pos);
+            // a row block's selection (block_index.boundBlocks) or the whole program's
+            args[17].arg = w.colOf(.pos, w.blockOf(args[17].arg));
             return out;
         }
         return out;

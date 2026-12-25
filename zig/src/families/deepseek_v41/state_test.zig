@@ -14,14 +14,20 @@ test {
 }
 test {
     _ = @import("kv_io_test.zig");
+    _ = @import("turns_roles_test.zig");
     inline for (.{ @import("forward.zig").Forward, @import("run.zig").Runner, @import("graphs.zig").Statics, @import("graphs.zig").EngramStage, @import("cuda_kv.zig").Kv, @import("forward_prefill.zig"), @import("longpf.zig"), @import("ced.zig"), @import("sessions_gpu.zig").Sessions, @import("slots.zig").SlotSet, @import("engine_hooks.zig") }) |m| std.testing.refAllDecls(m);
     _ = @import("kv_state.zig");
     _ = @import("ced_test.zig");
     _ = @import("longpf_test.zig");
     _ = @import("mhc_pfdec_test.zig");
+    _ = @import("mhc_pf_opt_test.zig");
     _ = @import("kv_glue_emit_test.zig");
     _ = @import("pf4k_test.zig");
+    _ = @import("profile_rows.zig");
+    _ = @import("profile.zig");
     _ = @import("pftbo_test.zig");
+    _ = @import("pfgroup_test.zig");
+    _ = @import("pfgroup_forward_test.zig");
     _ = @import("pfovl_test.zig");
     _ = @import("streamrb_test.zig");
 }
@@ -56,4 +62,9 @@ test {
 
 test {
     _ = @import("session_budget.zig");
+}
+
+test {
+    _ = @import("attn_wr_wiring_test.zig");
+    _ = @import("attn_x8_wiring_test.zig");
 }

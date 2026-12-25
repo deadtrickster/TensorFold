@@ -37,6 +37,9 @@ pub const Rows = struct {
     batches: std.ArrayList(Batch) = .empty,
     lut: *[65536]u16,
     cap: u32,
+    /// `rows` calls that may pass over a bulk batch of their table before it is dropped unread (TF_DSV41_PF_GROUP: a group
+    /// reads a table once a member, in the order the batches were asked for)
+    patience: u8 = 1,
     stats: Stats = .{},
     /// scratch reused by `rows` (sorted unique ids, their records)
     uniq: std.ArrayList(u64) = .empty,
@@ -312,7 +315,7 @@ pub const Rows = struct {
         const t = &r.tables[b.table];
         const keep = !bad and b.rows.len <= r.cap / 4;
         // a settle on another table never drops it: segments read layer 1 then 14, so the next 14 batch sees both
-        if (!keep and !bad and !b.read and (b.unread < 1 or li != b.table)) {
+        if (!keep and !bad and !b.read and (b.unread < r.patience or li != b.table)) {
             if (li == b.table) b.unread += 1;
             return;
         }

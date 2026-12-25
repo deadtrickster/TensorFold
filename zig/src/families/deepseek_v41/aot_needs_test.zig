@@ -10,6 +10,7 @@ const kvs = @import("cuda_kv.zig");
 const block = @import("block.zig");
 const block_prefill = @import("block_prefill.zig");
 const ced = @import("ced.zig");
+const score = @import("forward_score.zig");
 const check = @import("calls_check.zig");
 const Config = @import("config.zig").Config;
 
@@ -198,4 +199,64 @@ test "aot-needs: TF_DSV41_PF_4K enumerates the forward's 2,048-row pass too (its
         std.debug.print("PF_4K: _kv_store RING 4096 / 8192 listed {any}; unlisted variants (run, image, decoder) {any}\n", .{ rings, miss });
         return error.TestUnexpectedResult;
     }
+}
+
+test "aot-needs: TF_DSV41_INDEX_TP_SHARD's shares launch only variants the whole selections do" {
+    const gpa = testing.allocator;
+    const parsed = try std.json.parseFromSlice(struct { kernels: Sigs }, gpa, @embedFile("fixtures/aot-sigs.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    defer parsed.deinit();
+    const cfg: Config = .{};
+    var keep = std.heap.ArenaAllocator.init(gpa);
+    defer keep.deinit();
+    const w = try mainWidths(keep.allocator(), &cfg);
+    var n: Needs = .{ .gpa = gpa, .sigs = &parsed.value.kernels };
+    defer n.deinit();
+    var enc: [21]u32 = undefined;
+    for (&enc, 0..) |*l, i| l.* = @intCast(i);
+    const base: block.Options = .{ .gm_v2 = .one, .world = 2, .limit = 1 << 20, .rope_rows = (1 << 20) + 4096, .index_budget = 64 << 20, .stream_rb = 2 };
+    // the splits a prompt's length gives a selection: 1, 2, 16 (a whole multiple of 16) and 31-32 of 16,384 keys
+    const starts = [_]i64{ 2 * 4096, 32768, 65536, 500_000, 522_000, (1 << 20) - 2048 };
+    for ([_]bool{ false, true }) |on| for ([_]u32{ 0, 1 }) |rank| for ([_]i64{ 2048, 2047, 2033, 1041, 512, 129 }) |rows| for (starts) |start| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var o = base;
+        o.rank = rank;
+        o.index_tp_shard = on;
+        const cs = try block_prefill.emitReplay(arena.allocator(), &cfg, &w, o, enc[0..], rows, start, .encoder);
+        if (on) try testing.expectEqual(@as(usize, 0), try unlisted(arena.allocator(), &n, cs)) else _ = try n.program(cs);
+    };
+}
+
+test "aot-needs: every pass of a scored prompt (TF_DSV41_PROMPT_LOGPROBS) launches variants the served list has already" {
+    const knobs = [_][2][:0]const u8{
+        .{ "TF_DSV41_PREFILL", "replay" }, .{ "TF_DSV41_PREFILL_ROWS", "2048" }, .{ "TF_DSV41_SLOTS", "4" },     .{ "TF_DSV41_NEEDS_POOL", "1" },
+        .{ "TF_DSV41_GM_V2", "1" },        .{ "TF_DSV41_DRAFTS", "0" },          .{ "TF_DSV41_CONTEXT", "4096" },
+    };
+    defer for (knobs) |kv| {
+        _ = env.unsetenv(kv[0]);
+    };
+    for (knobs) |kv| _ = env.setenv(kv[0], kv[1], 1);
+    const gpa = testing.allocator;
+    const parsed = try std.json.parseFromSlice(struct { kernels: Sigs }, gpa, @embedFile("fixtures/aot-sigs.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    const w = try mainWidths(a, &cfg);
+    const sv = try aot_needs.Served.fromEnv();
+    try testing.expect(sv.replay and !sv.o.pf4k and sv.o.prefill_rows == 2048);
+    var n: Needs = .{ .gpa = gpa, .sigs = &parsed.value.kernels };
+    defer n.deinit();
+    var log: std.Io.Writer.Allocating = .init(gpa);
+    defer log.deinit();
+    try aot_needs.enumerate(gpa, &n, &cfg, &w, sv, &log.writer);
+    var backbone: [64]u32 = undefined;
+    for (backbone[0..cfg.layers], 0..) |*l, i| l.* = @intCast(i);
+    const dec = backbone[try ced.decoderStart(&cfg)..cfg.layers];
+    // the passes sliceOf makes: `keep` rows anywhere, fewer only from row 0
+    var m: i64 = 1;
+    while (m <= ced.keep) : (m += 1) try testing.expectEqual(@as(usize, 0), try unlisted(a, &n, try score.emit(a, &cfg, &w, sv.o, dec, m, 0)));
+    var start: i64 = 1;
+    while (start + ced.keep < 4096) : (start += 61) try testing.expectEqual(@as(usize, 0), try unlisted(a, &n, try score.emit(a, &cfg, &w, sv.o, dec, ced.keep, start)));
 }

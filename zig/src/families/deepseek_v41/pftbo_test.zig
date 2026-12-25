@@ -8,6 +8,7 @@ const branches = @import("branches.zig");
 const check = @import("calls_check.zig");
 const pk = @import("serve_knobs.zig");
 const fp = @import("forward_prefill.zig");
+const fwd = @import("forward.zig");
 const ws = @import("forward_prefill_k4.zig");
 const Config = @import("config.zig").Config;
 
@@ -39,6 +40,39 @@ test "TF_DSV41_PF_TBO and _GM_SMS: 0 / 1; 0 or 8-48 SMs, 0 (every SM) by default
     try testing.expectEqual([2]usize{ 512, 512 }, fp.pairSplit(2048, 1024).?);
     try testing.expectEqual(@as(?[2]usize, null), fp.pairSplit(2048, 1023));
     try testing.expectEqual([2]usize{ 4096, 4096 }, fp.pairSplit(4096, 8192).?);
+}
+
+test "a prompt's read-ahead: the next piece's tokens and the ones before them, as the prompt itself has them, for any cut" {
+    // TF_DSV41_PREFETCH_LATE asks after the piece ran: what it asks for is taken before, since the piece's commit moves the slot's tail
+    const keep = 3;
+    var prompt: [400]u32 = undefined;
+    for (&prompt, 0..) |*x, i| x.* = @intCast(1000 + i); // every token once: a wrong place shows
+    var prng = std.Random.DefaultPrng.init(1223);
+    const rnd = prng.random();
+    var moved: usize = 0; // cuts where the tail taken after the commit would have asked for other rows
+    for (0..2000) |_| {
+        const start = rnd.uintLessThan(usize, 200); // the slot stands here; its tail: the last `keep` tokens before
+        const call = rnd.intRangeAtMost(usize, 1, 120); // this call's tokens
+        const seg = rnd.intRangeAtMost(usize, 1, 64);
+        const piece = prompt[start + call ..][0..rnd.uintLessThan(usize, 60)]; // the prompt's next piece, if any
+        var slot: fwd.Slot = .{};
+        fp.tailOf(&slot, prompt[0..start], keep);
+        const ids = prompt[start..][0..call];
+        var at: usize = 0;
+        while (at < call) {
+            const n = @min(seg, call - at);
+            const x = fp.Next.after(ids, at, n, seg, piece, slot.tail[0..slot.tail_len], keep);
+            const b = start + at + n;
+            const want = if (at + n < call) prompt[b..][0..@min(seg, call - at - n)] else piece;
+            try testing.expectEqualSlices(u32, want, x.ids);
+            try testing.expectEqualSlices(u32, prompt[b -| keep..b], x.before[0..x.len]);
+            fp.tailOf(&slot, ids[at .. at + n], keep); // the piece's commit
+            const y = fp.Next.after(ids, at, n, seg, piece, slot.tail[0..slot.tail_len], keep);
+            if (!std.mem.eql(u32, y.before[0..y.len], x.before[0..x.len])) moved += 1;
+            at += n;
+        }
+    }
+    try testing.expect(moved > 100);
 }
 
 fn widths(a: std.mem.Allocator) !block.Widths {

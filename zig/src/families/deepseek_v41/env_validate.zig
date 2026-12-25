@@ -27,6 +27,15 @@ pub fn refusal(a: std.mem.Allocator, env: anytype) !?[]const u8 {
     return null;
 }
 
+/// TF_DSV41_BIAS32's file, null when unset or blank.
+pub fn bias32File() !?[]const u8 {
+    return environment.path("TF_DSV41_BIAS32", environment.rawText("TF_DSV41_BIAS32"));
+}
+
+pub fn nonBosGuard() !bool {
+    return @import("non_bos_guard.zig").parse(environment.rawText("TF_DSV41_NON_BOS_GUARD"));
+}
+
 pub fn startup() !void {
     try check(environment.Process{});
 }

@@ -55,6 +55,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
         .{ "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", "1" },
         .{ "TF_DSV41_ENGRAM_WAIT_S", "1" },
         .{ "TF_DSV41_GRAPHS_MAX", "1" },
+        .{ "TF_DSV41_PROGRAMS_MAX", "1" },
         .{ "TF_DSV41_GRAPH_BUCKET", "1" },
         .{ "TF_DSV41_GRAPH_BUCKET_GROW", "1" },
         .{ "TF_DSV41_GRAPH_ROWS_MAX", "1" },
@@ -90,11 +91,23 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
         .{ "TF_DSV41_ENGRAM_WARM", "1" },
         .{ "TF_DSV41_STALL_EXIT_S", "1" },
         .{ "TF_DSV41_GM_GU2", "1" },
+        .{ "TF_DSV41_GM_FP8_WIDE", "4096" },
         .{ "TF_DSV41_PF_4K", "1" },
         .{ "TF_DSV41_PF_4K_MEMORY_OK", "1" },
         .{ "TF_DSV41_PF_OVERLAP_SITE", "1" },
         .{ "TF_DSV41_PF_TBO", "1" },
+        .{ "TF_DSV41_PF_GROUP", "4" },
+        .{ "TF_DSV41_PF_GROUP_SIDE", "1" },
+        .{ "TF_DSV41_PF_GROUP_SIDE_ENGRAM", "1" },
+        .{ "TF_DSV41_LAYER_TURNS", "250" },
+        .{ "TF_DSV41_DEBT_BOUND", "1" },
+        .{ "TF_DSV41_ENDING_FIRST", "1" },
+        .{ "TF_DSV41_SHORT_JOIN", "1" },
+        .{ "TF_DSV41_PF_GROUP_COMPANY", "32768" },
         .{ "TF_DSV41_INDEX_BOUND", "1" },
+        .{ "TF_DSV41_DS_HEAD2", "1" },
+        .{ "TF_DSV41_INDEX_TP_SHARD", "1" },
+        .{ "TF_DSV41_LAYER_HASH_UPPER", "1" },
         .{ "TF_DSV41_X3LD_EPI", "1" },
         .{ "TF_DSV41_PF_DENSE", "off" },
         .{ "TF_DSV41_GM_V2", "0" },
@@ -198,17 +211,33 @@ test "DeepSeek runtime: legacy aliases, sets, case and pair grammar retain accep
 }
 
 test "DeepSeek runtime: bounds and tool controls never leak into common startup" {
+    try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_PROGRAMS_MAX", "4294967296"));
     for ([_][2][]const u8{
         .{ "TF_DSV41_MHC_SITE_ROWS", "257" },     .{ "TF_DSV41_PF_TBO_GM_SMS", "7" },
         .{ "TF_DSV41_GRAPH_BUCKET_GROW", "0.5" }, .{ "TF_DSV41_GRAPH_BUCKET_GROW", "17" },
         .{ "TF_DSV41_MAX_ROWS", "17" },           .{ "TF_DSV41_TREE", "1" },
         .{ "TF_DSV41_DRAFT_DEPTH", "16" },        .{ "TF_DSV41_STALL_EXIT_S", "18446744074" },
+        .{ "TF_DSV41_PF_GROUP", "1" },            .{ "TF_DSV41_PF_GROUP", "9" },
         .{ "TF_DSV41_DRAFT_TEMP_SCALE", "-0.1" }, .{ "TF_DSV41_DRAFT_TEMP_SCALE", "nan" },
     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
     for ([_][]const u8{ "COUNT", "FN_LAYERS", "TF_TP_WORLD", "TF_TP_RANK", "HOME", "TF_DSV41_SESSION_SLOTS_TURNS" }) |name|
         for (e.rules) |r| try t.expect(!std.mem.eql(u8, name, r.name));
     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_MHC_SITE_ROWS", "0"));
     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_PF_TBO_GM_SMS", "0"));
+    try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_PF_GROUP", "0"));
+    try t.expectEqual(@as(?u64, 8), try e.parse("TF_DSV41_PF_GROUP", "8"));
     try t.expectEqual(@as(?u64, 0), try e.parse("TF_DSV41_L2PF_ROWS", "0"));
     try t.expectEqual(@as(?u64, 18446744073709551615), try e.parse("TF_DSV41_GRAPH_ROWS_MAX", "18446744073709551615"));
+}
+
+test "non-BOS guard: registry defaults, strict values and named startup refusal" {
+    for ([_]?[]const u8{ null, "", "0" }) |raw| try t.expect(!try e.value(bool, "TF_DSV41_NON_BOS_GUARD", raw, false));
+    try t.expect(try e.value(bool, "TF_DSV41_NON_BOS_GUARD", "1", false));
+    for ([_][]const u8{ "2", "true", " 1", "1 ", " " }) |raw| {
+        const env: Fixture = .{ .name = "TF_DSV41_NON_BOS_GUARD", .raw = raw };
+        try t.expectError(error.InvalidEnvironment, e.checkScope(.dsv41, env));
+        const why = (try e.refusal(t.allocator, env, .{ .dsv41 = true })).?;
+        defer t.allocator.free(why);
+        try t.expect(std.mem.startsWith(u8, why, "TF_DSV41_NON_BOS_GUARD="));
+    }
 }

@@ -3,7 +3,13 @@ const std = @import("std");
 const sg = @import("sessions_gpu.zig");
 const ced = @import("ced.zig");
 const eh = @import("engram_host.zig");
+const image_opts = @import("image_opts.zig");
 const Blob = @import("kv").sessions.disk.Blob;
+const max_vid_rows: u32 = 1 << 20;
+
+fn validModelId(id: u32, vocab: u32) bool {
+    return id < vocab or (id >= image_opts.VBASE and id - image_opts.VBASE < max_vid_rows);
+}
 pub const Metadata = struct { pos: u64, tail_len: usize, tail: [eh.max_ngram]u32, stash: ced.Stash, ds: u64 };
 pub fn validate(s: *const sg.Sessions, bs: []const Blob) !Metadata {
     if (bs.len != s.pieces.len + 1) return error.BadBlob;
@@ -27,7 +33,7 @@ pub fn validate(s: *const sg.Sessions, bs: []const Blob) !Metadata {
     var m: Metadata = .{ .pos = pos, .tail_len = @intCast(tail_len), .tail = @splat(0), .stash = .{}, .ds = std.mem.readInt(u64, bytes[sg.Sessions.ds_at..][0..8], .little) };
     for (&m.tail, 0..) |*t, i| {
         t.* = std.mem.readInt(u32, bytes[16 + 4 * i ..][0..4], .little);
-        if (i < tail_len and t.* >= s.f.cfg.vocab) return error.BadBlob;
+        if (i < tail_len and !validModelId(t.*, s.f.cfg.vocab)) return error.BadBlob;
     }
     const c = bytes[sg.Sessions.ced_at..];
     m.stash.from = std.mem.readInt(u64, c[0..8], .little);
@@ -36,7 +42,7 @@ pub fn validate(s: *const sg.Sessions, bs: []const Blob) !Metadata {
     if (!s.measure.replay and (m.stash.from != 0 or m.stash.hi != 0)) return error.BadBlob;
     for (&m.stash.ids, 0..) |*t, i| t.* = std.mem.readInt(u32, c[16 + 4 * i ..][0..4], .little);
     var at = @max(m.stash.from, m.stash.hi -| ced.keep);
-    while (at < m.stash.hi) : (at += 1) if (m.stash.ids[@intCast(at % ced.ring)] >= s.f.cfg.vocab) return error.BadBlob;
+    while (at < m.stash.hi) : (at += 1) if (!validModelId(m.stash.ids[@intCast(at % ced.ring)], s.f.cfg.vocab)) return error.BadBlob;
     if (m.ds > pos or m.ds > s.measure.window) return error.BadBlob;
     return m;
 }

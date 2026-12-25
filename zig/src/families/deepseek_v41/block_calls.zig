@@ -53,6 +53,7 @@ pub const Call = struct {
     wait: u8 = 0, // on a main call, wait for mark m only (a `join` still waits for all)
     defer_side: bool = false, // TF_DSV41_MHC_DEFER: an mHC coefficient launch on the deferred stream
     defer_join: bool = false, // the main stream waits for it first (the coefficients' reader)
+    member: u8 = 0, // TF_DSV41_PF_GROUP: the segment of the group a glue step reads its ids and position from
 };
 
 /// TF_DSV41_MHC_DEFER_AT=exchange: move each deferred launch to just before the next exchange or its join, in-region.

@@ -65,6 +65,13 @@ pub fn suffixRows(cfg: *const Config, kept: u32) Error!u32 {
     return kept + (cfg.layers - d) * (cfg.window - 1);
 }
 
+/// The rows before a resume point that rebuild a snapshot's state there (forward_prefill.rewind): the stash's and the
+/// rings' last `window` rows are exact once every encoder layer below them saw `window` - 1 exact rows more.
+pub fn rewindRows(cfg: *const Config) Error!u32 {
+    const d = try decoderStart(cfg);
+    return std.mem.alignForward(u32, cfg.window + d * (cfg.window - 1), grid);
+}
+
 /// Every row: an encoder layer is not cone-limited.
 pub const all_rows: u32 = std.math.maxInt(u32);
 
@@ -129,6 +136,8 @@ pub const roles = [_][]const u8{ "s.ced.x", "s.ced.out", "s.ced.pre", "s.ced.pos
 test "replay rules as replay.py / sessions.py / batch.py" {
     const cfg: Config = .{};
     try std.testing.expectEqual(@as(u32, 20), try decoderStart(&cfg));
+    // 128 rows behind 20 layers of 127 more: 2,668, on the grid
+    try std.testing.expectEqual(@as(u32, 2672), try rewindRows(&cfg));
     // n <= 128: R0 = 0, the decoder sees the whole prefilled part
     try std.testing.expectEqual(Tail{ .r0 = 0, .m = 0 }, tailOf(0));
     try std.testing.expectEqual(Tail{ .r0 = 0, .m = 44 }, tailOf(44));

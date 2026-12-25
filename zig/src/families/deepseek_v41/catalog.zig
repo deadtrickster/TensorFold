@@ -105,6 +105,9 @@ pub fn collectWithLimit(optin: u32) !void {
     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true }));
     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
     @import("catalog_geometry.zig").operators(try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144));
+    @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolve(m[7], 262144), try dk.attn_pf.x8.Set.resolve(m[7], 262144), try m[7].function(dk.attn_rms2.symbol));
+    @import("catalog_geometry.zig").attnWr(try dk.attn_wr.Set.resolve(m[7], 262144), try dk.attn_wr.few.Set.resolve(m[7], 262144));
+    @import("catalog_geometry.zig").pfdJoin(try dk.pfd_join.Set.resolve(m[12..14], 262144));
     const kv = try dk.kv_glue.Functions.resolve(m[27]);
     entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
     var sampling = try dk.sampling.Functions.load(&driver);

@@ -51,9 +51,12 @@ test "Completion ownership: physical snapshot policy counts its complete payload
 fn historyFail(a: std.mem.Allocator) !void {
     var s: sg.Sessions = undefined;
     var histories = [_]std.ArrayList(i32){.empty};
+    var keys = [_]std.ArrayList(u32){.empty};
     s.gpa = a;
     s.hist = &histories;
+    s.keys = &keys;
     defer histories[0].deinit(a);
+    defer keys[0].deinit(a);
     var ids: [128]u32 = @splat(7);
     s.commitAt(0, &ids) catch |e| {
         try t.expectEqual(@as(usize, 0), histories[0].items.len);

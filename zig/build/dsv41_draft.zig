@@ -24,6 +24,10 @@ pub fn steps(b: *std.Build) void {
     b.step("test-draft-dsv41-host", "DeepSeek draft source and host capability metadata without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = source, .filters = &.{ "draft sources:", "host info:" } })).step);
     const verdicts = @import("dsv41_cuda.zig").module(b, b.graph.host, "sched_verdict_test.zig", false);
     b.step("test-dsv41-wait-reasons-host", "DeepSeek planner verdicts reach the load ledger as their wait reasons, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = verdicts })).step);
+    const shorts = @import("dsv41_cuda.zig").module(b, b.graph.host, "short_join_test.zig", false);
+    b.step("test-dsv41-short-join", "Short prompts read in one program: each row's launches, the buffer plan (part of test-dsv41-draft)").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = shorts })).step);
+    const turned = @import("dsv41_cuda.zig").moduleAt(b, b.graph.host, .ReleaseSafe, "turns_sched_test.zig", false);
+    b.step("test-dsv41-turns", "Prompt pieces cut between layers: the real lane host, planner and plan link, two ranks, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = turned, .filters = &.{"layer turns"} })).step);
     inline for (.{ false, true }) |cross| {
         const target = if (cross) b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }) else b.graph.host;
         const root = @import("dsv41_cuda.zig").moduleAt(b, target, if (cross) .Debug else .ReleaseSafe, "device_host_test.zig", cross);
@@ -42,6 +46,8 @@ pub fn steps(b: *std.Build) void {
             b.step("test-dsv41-device-host", "Host checks of actual row and device plans, no device work").dependOn(&b.addRunArtifact(tests).step);
             const selected = b.addTest(.{ .root_module = root, .filters = &.{ "layer hash:", "Draft state:", "row mode:", "session protocol:", "restore identity:" } });
             b.step("test-dsv41-diagnostic-integration-host", "DeepSeek trace, row and session integration without the full AOT enumeration").dependOn(&b.addRunArtifact(selected).step);
+            const gate = b.addTest(.{ .root_module = root, .filters = &.{ "engram gate:", "engram cores:" } });
+            b.step("test-dsv41-engram-gate-host", "The Engram gate's worker, its cores and its watch, without devices").dependOn(&b.addRunArtifact(gate).step);
             const stall = b.addTest(.{ .root_module = root, .filters = &.{ "token recorder:", "round progress:", "snapshot stall:", "KV union stall:" } });
             b.step("test-dsv41-stall-host", "DeepSeek stall progress, recorder forwarding and refusal ownership without devices").dependOn(&b.addRunArtifact(stall).step);
             const snapshots = b.addTest(.{ .root_module = root, .filters = &.{ "Snapshot state: blob allocation", "Snapshot state: parking peak" } });

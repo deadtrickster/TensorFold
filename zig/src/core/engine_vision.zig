@@ -31,6 +31,9 @@ pub const Vision = struct {
     ctx: *anyopaque,
     /// The image's bytes (any format the platform decodes) at most ``max_tokens`` tokens; allocated in ``a``.
     prepare: *const fn (ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!PreparedImage,
+    /// Optional out-of-process encoder. Health can call the probe without borrowing a live engine.
+    sidecar_ready: ?*const fn () bool = null,
+    decode_videos: ?*const fn (ctx: *anyopaque, a: Allocator, request: []const u8, clips: u32) anyerror![]const u8 = null,
     /// The token the chat template writes once per image, expanded to the image's tokens.
     image_token: u32,
     /// The tokens the template wraps an image in (the image token among them): text that spells one stays text.

@@ -82,6 +82,7 @@ pub const Served = struct {
     io: std.Io,
     m: *model.Model,
     x: *ln.Lanes,
+    vision_sc: ?*@import("vision_sidecar.zig").Sidecar = null,
     nd: drive.NoDraft = .{},
     costs: costs_mod.Costs,
     arena: std.heap.ArenaAllocator,
@@ -116,7 +117,7 @@ pub const Served = struct {
         s.nd = .{};
         // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
         const knobs = calib_env.Knobs.fromEnv();
-        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)) };
+        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)), .id = calibConfigId(dir) };
         var cal = try calib_env.load(gpa, io, knobs, want, 64);
         defer if (cal.path) |p| gpa.free(p);
         if (cal.source == .measure) {
@@ -127,6 +128,10 @@ pub const Served = struct {
             cal.source = .measured;
             if (cal.path) |p| gpa.free(p);
             cal.path = got.path;
+            if (try calib_env.fixedTable(gpa, io, knobs)) |fixed| {
+                cal.deinit(gpa);
+                cal = fixed;
+            }
         }
         s.costs = cal.costs;
         std.log.info("dsv41 draft costs: {t}{s}{s}, verify 1 / 16 rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ cal.source, if (cal.path != null) " " else "", cal.path orelse "", s.costs.windowMs(1), s.costs.windowMs(16), s.costs.draft });
@@ -146,7 +151,10 @@ pub const Served = struct {
         const trees = if (m.pass != null) try tree.Settings.fromEnv() else tree.Settings{};
         // Only rank 0 allocates; its explicit row plans keep every TP follower on the same windows.
         const lane_alloc = try @import("sys").environment.read(bool, "TF_DSV41_LANE_ALLOC", false);
-        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+        const ls = try lookup.Settings.fromEnv();
+        const copy_first_env = try @import("sys").environment.read(bool, "TF_DSV41_COPY_FIRST", false);
+        const copy_first = copy_first_env and ls.plan and ls.lookup;
+        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
         s.arena = std.heap.ArenaAllocator.init(gpa);
         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
@@ -159,8 +167,32 @@ pub const Served = struct {
         s.core = lanes.Engine.init(gpa, &s.cfg, s.x.backend(), s.clock.clock());
         s.x.attach(&s.core);
         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
-        s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
+        s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null, .cache_salt = try cacheSalt(&m.gt) }));
         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
+        s.vision_sc = null;
+        if (@import("sys").environment.rawText("TF_DSV41_VISION_ADDR")) |raw_va| {
+            const vs_mod = @import("vision_sidecar.zig");
+            if (vs_mod.Sidecar.parseAddr(raw_va)) |hp| {
+                const max_imgs = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_IMAGES", 50);
+                const max_rows = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_ROWS", 40000);
+                const sc = try gpa.create(vs_mod.Sidecar);
+                sc.* = .{ .host = hp.host, .port = hp.port, .max_images = max_imgs, .max_rows = max_rows, .dim = m.f.cfg.hidden };
+                s.vision_sc = sc;
+                s.host.info_.vision = .{
+                    .ctx = sc,
+                    .prepare = vs_mod.Sidecar.prepare,
+                    .sidecar_ready = vs_mod.Sidecar.ready,
+                    .decode_videos = vs_mod.Sidecar.decodeVideos,
+                    .image_token = 129264,
+                    .image_tokens = max_imgs * 1024,
+                    .max_images = max_imgs,
+                    .explain = vs_mod.Sidecar.explain,
+                };
+                std.log.info("dsv41 vision: sidecar {s} (up to {d} images/frames, {d} max visual tokens)", .{ raw_va, max_imgs, max_rows });
+            } else {
+                std.log.warn("dsv41 vision: ignoring invalid TF_DSV41_VISION_ADDR={s}", .{raw_va});
+            }
+        }
         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
         s.host.on_thread = .{ .ctx = m, .run = bindContext };
         // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
@@ -182,19 +214,158 @@ pub const Served = struct {
                 std.log.info("dsv41 rounds: {s}", .{sh.describe(&buf)});
             }
         } else std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
+        // TF_DSV41_PROMPT_LOGPROBS: every prompt row's log-probability (forward_score.zig), and with it the reply's
+        if (@import("forward_prefill.zig").state(&m.f).scores) {
+            if (s.sched == null) {
+                std.log.scoped(.dsv41).err("TF_DSV41_PROMPT_LOGPROBS=1 needs TF_DSV41_PREFILL_PIECES=1 and the served shape", .{});
+                return error.BadKnob;
+            }
+            std.log.scoped(.dsv41).warn("TF_DSV41_PROMPT_LOGPROBS=1: a MEASURING server, not one for chats: a scored prompt holds every other request while it runs, and one rank alone out of memory for it ends the server", .{});
+            s.host.info_.prompt_logprobs = true;
+            s.host.info_.logprobs = true;
+        }
         logStartup(m, if (s.sched) |sh| sh.p.s.floor != null else false);
         s.lookup = null;
-        const ls = try lookup.Settings.fromEnv();
+        const pred_on = try @import("sys").environment.read(bool, "TF_DSV41_PREDICTION", false);
+        const pred_max = try @import("sys").environment.read(u32, "TF_DSV41_PREDICTION_MAX", 65536);
         if (ls.plan) {
             const pl = try gpa.create(lookup.Planner);
             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, m.pass != null);
             s.lookup = pl;
-            s.host.proposers = .{ .ctx = pl, .make = makeLookup, .free = freeLookup };
-            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (ls.lookup) "" else ", lookup off" });
+            s.host.proposers = .{
+                .ctx = pl,
+                .make = makeLookup,
+                .make_with_prediction = if (pred_on and ls.lookup) makeLookupWithPrediction else null,
+                .free = freeLookup,
+            };
+            s.host.info_.prediction = pred_on and ls.lookup;
+            s.host.info_.prediction_max = pred_max;
+            std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s}{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (copy_first) ", copy-first" else "", if (pred_on and ls.lookup) ", prediction" else "", if (ls.lookup) "" else ", lookup off" });
+        } else if (pred_on) {
+            std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; disabled", .{});
         }
         try s.host.start();
         s.rec = Recorder.init(gpa, io, s.host.engine());
         return s;
+    }
+
+    fn calibConfigId(dir: []const u8) u64 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("dsv41-calib-v13-p0070\x00");
+        h.update(dir);
+        h.update("\x00buckets=");
+        for (@import("rowtab.zig").buckets) |b| {
+            var tmp: [16]u8 = undefined;
+            h.update(std.fmt.bufPrint(&tmp, "{d},", .{b}) catch "");
+        }
+        h.update("\x00");
+        const keys = [_][:0]const u8{
+            "TF_DSV41_EXPERT_TOPP",
+            "TF_DSV41_DS_EXPERT_TOPP",
+            "TF_DSV41_DS_EXPERT_TOPP_MODE",
+            "TF_DSV41_X3LD_EPI",
+            "TF_DSV41_X3LD_EPI_PD",
+            "TF_DSV41_X3LD_EPI_PD_GU",
+            "TF_DSV41_X3LD_EPI_GU_WIDE",
+            "TF_DSV41_X3LD_EPI_GU_FILL",
+            "TF_DSV41_X3LD_EPI_SPLIT",
+            "TF_DSV41_LIN2",
+            "TF_DSV41_LIN2_CLUSTER",
+            "TF_DSV41_ROUND_GRAPH",
+            "TF_DSV41_ROUND_GRAPH_HEAD",
+            "TF_DSV41_MHC_PFDEC",
+            "TF_DSV41_COEF_LATE",
+            "TF_DSV41_MHC_PROJ_DEFER",
+            "TF_DSV41_MHC_PROJ_MIN_ROWS",
+            "TF_DSV41_MHC_PROJ_SPIN",
+            "TF_DSV41_KV_SKIP_CLEAN_SYNC",
+            "TF_DSV41_ATTN_SPLIT_ROWS",
+            "TF_DSV41_ATTN_SPLIT_SWA_ROWS",
+            "TF_DSV41_ATTN_SPLIT_P2",
+            "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS",
+            "TF_DSV41_DRAFT_CHAIN_CUDA",
+            "TF_DSV41_NUCLEUS",
+            "TF_DSV41_NUC_COMPACT",
+            "TF_DSV41_DS_NUC_GAMMA",
+            "TF_DSV41_DRAFT_ALPHA_TAIL",
+            "TF_DSV41_DRAFT_BETA_TAIL",
+            "TF_DSV41_MARKOV_FP8",
+            "TF_DSV41_KV_SPLIT",
+            "TF_DSV41_KV_SPLIT_COMPACT",
+            "TF_DSV41_KV_SPLIT_DEDUP",
+            "TF_DSV41_KV_SPLIT_EARLY",
+            "TF_DSV41_KV_SPLIT_HISTORY",
+            "TF_DSV41_ENGRAM_WKV_SHARD",
+            "TF_DSV41_ENGRAM_X8",
+            "TF_DSV41_IX_WP_KERNEL",
+            "TF_DSV41_SEARCH_FIRST",
+            "TF_TP_ROCE_CHUNKED_KB",
+            "TF_TP_MAILBOX_MAX_KB",
+            "TF_DSV41_INDEX_BUDGET_MIB",
+            "TF_DSV41_R1",
+            "TF_DSV41_DENSE_GB10",
+            "TF_DSV41_DENSE_GB10_MTP",
+            "TF_DSV41_DENSE_PDL",
+            "TF_DSV41_L2PF",
+            "TF_DSV41_L2PF_MB",
+            "TF_DSV41_L2PF_O_MB",
+            "TF_DSV41_L2PF_F_MB",
+            "TF_DSV41_L2PF_X_MB",
+            "TF_DSV41_L2PF_HEAD_MB",
+            "TF_DSV41_L2PF_DELAY_US",
+            "TF_DSV41_L2PF_ENGRAM_LATE",
+            "TF_DSV41_L2PF_PACE_GBPS",
+            "TF_DSV41_L2PF_SITE_MASK",
+            "TF_DSV41_DS_L2PF_MASK",
+            "TF_DSV41_L2PF_O_NO_IX",
+            "TF_DSV41_L2PF_F2",
+            "TF_DSV41_DSPARK_WIDTH",
+            "TF_DSV41_DSPARK_NARROW",
+            "TF_DSV41_DSPARK_W2",
+            "TF_DSV41_DSPARK_W1",
+            "TF_DSV41_DSPARK_FORCE_W",
+            "TF_DSV41_DSPARK_EMIT_J",
+            "TF_DSV41_ATTN_PO_DISCARD",
+            "TF_DSV41_ATTN_SWA_DIRECT",
+            "TF_DSV41_ATTN_FUSE_WOA",
+            "TF_DSV41_L2PF_X_REORDER",
+            "TF_DSV41_EMC",
+            "TF_DSV41_MARKOV_RESCUE",
+            "TF_DSV41_MARKOV_ANCHOR",
+            "TF_DSV41_MARKOV_PARTS",
+            "TF_DSV41_MARKOV_TAIL",
+            "TF_DSV41_MARKOV_FULL",
+            "TF_DSV41_DS_DRAFT_NUC",
+            "TF_DSV41_DS_COMPACT",
+            "TF_DSV41_ENGRAM_KEEPALIVE_MS",
+            "TF_DSV41_BUCKET_VERIFY",
+            "TF_DSV41_SHORT_IDX_SKIP",
+        };
+        const env = @import("sys").environment;
+        for (keys) |k| {
+            h.update(k);
+            h.update("=");
+            if (env.Process.get(.{}, k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
+            h.update("\x00");
+        }
+        // its timing events lengthen every round: a profiled start's prices keep a name of their own (off: the name as before)
+        if (env.Process.get(.{}, "TF_DSV41_GRAPH_PROFILE") != null) h.update("graph-profile\x00");
+        // rounds of 17 rows and more take the faster router: their prices keep a name of their own too (off: as before)
+        if (env.Process.get(.{}, "TF_DSV41_ROUTER_WIDE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " "), "1")) h.update("router-wide\x00");
+        // and rounds of 9 to 16 rows with TF_DSV41_ROUTER_ROUND
+        if (env.Process.get(.{}, "TF_DSV41_ROUTER_ROUND")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " "), "1")) h.update("router-round\x00");
+        // and rounds of 3 to 32 rows with TF_DSV41_ATTN_WRITE
+        if (env.Process.get(.{}, "TF_DSV41_ATTN_WRITE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " "), "1")) h.update("attn-write\x00");
+        // and rounds of 1 to 4 rows with TF_DSV41_ATTN_WRITE_FEW
+        if (env.Process.get(.{}, "TF_DSV41_ATTN_WRITE_FEW")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " "), "1")) h.update("attn-write-few\x00");
+        // the greeting guard adds a look at every token's position to the router
+        if (env.Process.get(.{}, "TF_DSV41_NON_BOS_GUARD")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " "), "1")) h.update("non-bos-guard\x00");
+        // a shorter draft pass has prices of its own (off: the name as before)
+        if (@import("dspark_dev.zig").head2FromEnv() catch false) h.update("ds-head2\x00");
+        var digest: [32]u8 = undefined;
+        h.final(&digest);
+        const id = std.mem.readInt(u64, digest[0..8], .little);
+        return if (id == 0) 1 else id;
     }
 
     fn syncStream(ctx: *anyopaque) anyerror!void {
@@ -230,6 +401,11 @@ pub const Served = struct {
         if (m.gt.rows) |b| {
             const st = b.stats;
             try w.print(", \"rowgraphs\": {{\"windows\": {d}, \"rows\": {d}, \"padded\": {d}, \"builds\": {d}, \"build_ms\": {d:.2}, \"captures\": {d}, \"capture_ms\": {d:.2}, \"eager\": {d}, \"prep_ms\": {d:.2}, \"stage_ms\": {d:.2}, \"launch_ms\": {d:.2}, \"keep_ms\": {d:.2}}}", .{ st.windows, st.rows, st.padded, st.builds, @as(f64, @floatFromInt(st.build_ns)) / 1e6, st.captures, @as(f64, @floatFromInt(st.capture_ns)) / 1e6, st.eager, @as(f64, @floatFromInt(st.prep_ns)) / 1e6, @as(f64, @floatFromInt(st.stage_ns)) / 1e6, @as(f64, @floatFromInt(st.launch_ns)) / 1e6, @as(f64, @floatFromInt(st.keep_ns)) / 1e6 });
+            // TF_DSV41_GRAPH_MARKS: the per-group GPU times of the replays read, beside the counters above
+            if (b.f.runner.marks) |mk| {
+                mk.readPending();
+                try mk.writeJson(w);
+            }
         }
     }
 
@@ -238,6 +414,14 @@ pub const Served = struct {
         const x = try gpa.create(lookup.Proposer);
         errdefer gpa.destroy(x);
         x.* = try lookup.Proposer.init(pl, gpa, prompt, eos);
+        return x.proposer();
+    }
+
+    fn makeLookupWithPrediction(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer {
+        const pl: *const lookup.Planner = @ptrCast(@alignCast(ctx));
+        const x = try gpa.create(lookup.Proposer);
+        errdefer gpa.destroy(x);
+        x.* = try lookup.Proposer.initWithPrediction(pl, gpa, prompt, prediction, eos);
         return x.proposer();
     }
 
@@ -259,6 +443,7 @@ pub const Served = struct {
         const gpa = s.gpa;
         s.host.stop();
         if (s.lookup) |pl| gpa.destroy(pl);
+        if (s.vision_sc) |sc| gpa.destroy(sc);
         if (s.sched) |sh| {
             s.m.gt.settleReleases();
             sh.deinit();
@@ -411,7 +596,17 @@ const HostInfo = struct {
     prefill_step: u32 = 0,
     structures: bool = false,
     sessions: bool = false,
+    cache_salt: bool = false,
 };
+
+/// TF_DSV41_CACHE_SALT=1: a request's `cache_salt` keys its kept conversations (kv/vision_pieces.zig `saltedKey`); it
+/// needs the session store and the served shape, whose commits go by key words.
+fn cacheSalt(gt: *const @import("target.zig").GpuTarget) !bool {
+    if (!try @import("sys").environment.read(bool, "TF_DSV41_CACHE_SALT", false)) return false;
+    if (gt.sessions != null and gt.own_prefill and gt.prompt_tail == .verify) return true;
+    std.log.scoped(.dsv41).err("TF_DSV41_CACHE_SALT=1 needs TF_DSV41_SESSIONS=1, TF_DSV41_OWN_PREFILL=1 and TF_DSV41_PROMPT_TAIL=verify", .{});
+    return error.BadKnob;
+}
 
 fn hostInfo(o: HostInfo) api.Info {
     return .{
@@ -424,6 +619,7 @@ fn hostInfo(o: HostInfo) api.Info {
         .prefill_step = o.prefill_step,
         .structures = o.structures,
         .prompt_cache = o.sessions,
+        .cache_salt = o.cache_salt,
     };
 }
 
@@ -438,6 +634,9 @@ test "host info: DeepSeek CUDA advertises prompt_cache iff sessions are open wit
     try t.expect(!open_info.warm_turns and !open_info.capability(.warm_turns));
     try t.expect(!open_info.cache_salt and !open_info.capability(.cache_salt));
     try t.expect(open_info.structures and open_info.lanes == 4 and open_info.context_window == 65536);
+
+    const salted_info = hostInfo(.{ .lanes = 4, .context_window = 65536, .sessions = true, .cache_salt = true }).ofLanes();
+    try t.expect(salted_info.cache_salt and salted_info.capability(.cache_salt));
 
     const closed_info = hostInfo(.{ .lanes = 4, .context_window = 65536, .sessions = false }).ofLanes();
     try t.expect(!closed_info.prompt_cache and !closed_info.capability(.prompt_cache));
@@ -507,4 +706,32 @@ test "token recorder: a refused submission releases its prompt and live entry" {
     for ([_]api.Id{ 41, 42 }) |id| try std.testing.expectError(error.Closed, engine_.submit(id, &request, sink));
     try std.testing.expectEqual(@as(usize, 2), f.calls);
     try std.testing.expectEqual(@as(usize, 0), r.live.count());
+}
+
+test "calibration name: a start with the graph profile stores its prices under a name of its own" {
+    const env = @import("sys").env;
+    const key = "TF_DSV41_GRAPH_PROFILE";
+    _ = env.unsetenv(key);
+    defer _ = env.unsetenv(key);
+    const plain = Served.calibConfigId("/models/v41");
+    _ = env.setenv(key, "/cache/graphs.json", 1);
+    const profiled = Served.calibConfigId("/models/v41");
+    try std.testing.expect(profiled != plain);
+    _ = env.setenv(key, "/tmp/other.json", 1); // the file's place is no setting of the rounds
+    try std.testing.expectEqual(profiled, Served.calibConfigId("/models/v41"));
+    _ = env.unsetenv(key);
+    try std.testing.expectEqual(plain, Served.calibConfigId("/models/v41"));
+}
+
+test "calibration name: a start with TF_DSV41_ATTN_WRITE or _FEW measures its own prices; 0 and unset keep the old name" {
+    const env = @import("sys").env;
+    for ([_][:0]const u8{ "TF_DSV41_ATTN_WRITE", "TF_DSV41_ATTN_WRITE_FEW" }) |key| {
+        _ = env.unsetenv(key);
+        defer _ = env.unsetenv(key);
+        const plain = Served.calibConfigId("/models/v41");
+        _ = env.setenv(key, "0", 1);
+        try std.testing.expectEqual(plain, Served.calibConfigId("/models/v41"));
+        _ = env.setenv(key, "1", 1);
+        try std.testing.expect(Served.calibConfigId("/models/v41") != plain);
+    }
 }

@@ -129,6 +129,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const mail_run = b.addRunArtifact(b.addTest(.{ .root_module = mail }));
     b.step("test-tp-mailbox-host", "Mailbox layout, rank-order sums and flag/epoch protocol for 2 to 8 CPU ranks").dependOn(&mail_run.step);
     if (host.result.os.tag != .linux) tp_step.dependOn(&mail_run.step);
+    if (host.result.os.tag == .linux) {
+        const trace = b.addRunArtifact(b.addTest(.{ .root_module = test_module, .filters = &.{"trace"} }));
+        b.step("test-roce-trace-host", "The RoCE proxy's exchange recorder: early and late peers, two ranks over shared memory").dependOn(&trace.step);
+    }
     const multi_root = module(b, host, .debug, runtime(b, host, .debug));
     multi_root.root_source_file = b.path("zig/src/fabric/tp/roce_multi_host.zig");
     const multi = b.addRunArtifact(b.addTest(.{ .root_module = multi_root }));

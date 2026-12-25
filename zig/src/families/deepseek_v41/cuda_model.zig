@@ -36,7 +36,6 @@ const l2pf_mod = @import("l2pf.zig");
 const iface = @import("draft/iface.zig");
 const cuda_stage = @import("cuda_stage.zig");
 const stage = @import("stage_range.zig");
-
 /// The files `boot` opens under TF_DSV41_ASSETS, and the refusal that names them when it is unset (serve_engine.zig).
 pub const asset_names = struct {
     pub const rope = "rope.bin";
@@ -44,7 +43,6 @@ pub const asset_names = struct {
     pub const aot = "aot";
     pub const unset = "TF_DSV41_ASSETS: the dir with " ++ rope ++ ", " ++ token_map ++ " and " ++ aot ++ "/ (cuda_model.zig)";
 };
-
 pub const Options = struct {
     drafts: bool = true,
     /// rows a prefill window takes (the decode buckets the plan sizes for) when the prompt runs as decode windows
@@ -60,9 +58,7 @@ pub const Options = struct {
     /// TP=1 or TP=2 front stage (layers 0..31 + embedding, CED prefill + graphed decode) feeding a Metal tail
     front_stage: bool = false,
 };
-
 pub const frontStageEnv = cuda_stage.frontStageEnv;
-
 /// TF_DSV41_LAYERS=<lo>-<hi>: load and run only that backbone prefix (a reference prefix's model; null: every layer)
 pub fn layersEnv(gpa: std.mem.Allocator) !?[]const u32 {
     const lo, const hi = (try @import("sys").environment.range("TF_DSV41_LAYERS", @import("sys").environment.rawText("TF_DSV41_LAYERS"))) orelse return null;
@@ -70,17 +66,14 @@ pub fn layersEnv(gpa: std.mem.Allocator) !?[]const u32 {
     for (ls, 0..) |*l, i| l.* = lo + @as(u32, @intCast(i));
     return ls;
 }
-
 /// TF_DSV41_CONTEXT: the slot's positions; null: block.Options' 4,096
 pub fn contextEnv() !?i64 {
     return @import("sys").environment.read(?i64, "TF_DSV41_CONTEXT", null);
 }
-
 /// TF_DSV41_OWN_PREFILL=0: prompts as 16-row decode windows (every rank must agree: the plans differ)
 pub fn ownPrefillEnv() !bool {
     return @import("sys").environment.read(bool, "TF_DSV41_OWN_PREFILL", true);
 }
-
 pub const Model = struct {
     gpa: std.mem.Allocator,
     retained_next: ?*Model = null,
@@ -130,7 +123,6 @@ pub const Model = struct {
     grammar: ?*gg.Masks = null,
     /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
     l2pf: ?*l2pf_mod.L2pf = null,
-
     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
     pub fn draftPass(m: *Model) ?iface.Pass {
         if (m.slot_pass) |x| return x.pass();
@@ -176,7 +168,11 @@ pub const Model = struct {
         const a = m.arena.allocator();
         const cwd = std.Io.Dir.cwd();
         m.tcfg = try tp.Config.fromEnv();
+        // the switches both ranks must have alike, compared before the first exchange (rank_shared.zig)
+        if (m.tcfg.world > 1) m.tcfg.family_settings = try @import("rank_shared.zig").settings(a, &@import("serve_knobs.zig").env);
         try cuda_stage.validateTp(o, m.tcfg.rank, m.tcfg.world);
+        // TF_DSV41_MHC_PF_SPLIT: both ranks or neither, else one waits for an exchange the other never sends
+        m.tcfg.family = @import("mhc_split.zig").combineAgreement(null, &@import("serve_knobs.zig").env);
         m.driver = try cuda.Driver.open();
         errdefer if (!keep_owner) m.driver.close();
         try @import("dev_arena.zig").applySchedule(&m.driver, @intCast(m.tcfg.device)); // TF_CUDA_SCHED
@@ -193,6 +189,7 @@ pub const Model = struct {
         var inventory_group: cuda.tp_group.Group = .{ .lib = m.session.lib, .comm = m.session.nccl.comm, .rank = m.session.nccl.me, .world = m.session.nccl.size };
         m.benchmark_group = try @import("core").benchmark_group.cuda(a, io, &m.ctx, &inventory_group, m.stream);
         m.supervisor = .{ .io = io, .ctx = m, .healthy = @import("model_health.zig").context, .fail = @import("model_health.zig").failed, .progress = if (stall_ns > 0) &m.progress else null, .stall_ns = stall_ns };
+        if (m.session.fate != null and m.tcfg.world == 2) m.supervisor.?.session = &m.session;
         m.supervisor.?.start() catch |err| {
             m.session.bootFailed(err);
             return err;
@@ -230,35 +227,64 @@ pub const Model = struct {
         const world: u32 = @intCast(comm.world());
         var load_cache = @import("core").checkpoint.cache.Load.begin(io, world > 1);
         defer load_cache.deinit();
-        try @import("session_protocol.zig").preflight(&m.session.plan);
+        const protocol = @import("session_protocol.zig");
+        try protocol.preflight(&m.session.plan);
+        // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+        const vision = try @import("image_opts.zig").fromEnv();
+        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias, try @import("sys").environment.read(u32, "TF_DSV41_LAYER_TURNS", 0) > 0)) catch |err| {
+            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_LAYER_TURNS (on or off) must be the same on both ranks", .{@errorName(err)});
+            return err;
+        };
+        if (vision.images and !cuda_stage.isStaged(o))
+            try @import("image_opts.zig").admitPrefill(o.own_prefill);
         var so = try sg.optionsFromEnv();
         if (o.stage_rank != null) so.enabled = false;
         // rank 0's --prompt-cache-gib (or variable) on every rank: one resident limit, the same evictions
         so.resident_bytes = try @import("session_budget.zig").agree(&m.session.plan, so.resident_bytes, o.prompt_cache_gib);
-        m.cfg = try Config.readBound(gpa, io, pack_dir, o.bound, false);
-        // the release's FP8 blocks parse (Metal runs them); refused here, before any pack or launch on CUDA
+        var prepared_boot = try @import("prepared_only.zig").fromEnv(gpa, io, m.tcfg.rank, world, cuda_stage.isStaged(o));
+        defer if (prepared_boot) |*b| b.deinit();
+        var cache: ?prepared.Cache = if (prepared_boot) |*b| b.takeCache() else null;
+        defer if (cache) |*c| c.deinit();
+        m.cfg = if (prepared_boot) |b| b.cfg else try Config.readBound(gpa, io, pack_dir, o.bound, false);
+        try @import("non_bos_guard.zig").geometry(try @import("env_validate.zig").nonBosGuard(), m.cfg.layers, m.cfg.experts);
         try @import("cuda_format.zig").admit(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world);
         try @import("block_admission.zig").serving(&m.cfg, world);
         if (o.own_prefill) try @import("block_admission.zig").nativePrefill(&m.cfg, world);
-        m.pack = if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
+        m.pack = if (prepared_boot) |*b| b.takePack() else if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
         const backbone = try cuda_stage.backboneLayers(a, &m.cfg, o);
         var ds: [8]u32 = undefined;
         const blocks = if (o.drafts) try std.mem.concat(a, u32, &.{ backbone, dspark_emit.blocks(&m.cfg, &ds) }) else backbone;
         const float_linear = try @import("serve_knobs.zig").floatLinear(&@import("serve_knobs.zig").env);
+        if (prepared_boot) |*b| try b.check(try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
         m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
         try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
-        m.weights = .{ .gpa = gpa, .digest = false }; // no weights check reads the digests here (load.zig)
+        const engram_wkv_shard = world > 1 and try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_WKV_SHARD", true);
+        const engram_wkv_fp8 = m.kernels.ops.engram_fp8 != null and try @import("serve_knobs.zig").engramWkvFp8(&@import("serve_knobs.zig").env);
+        m.weights = .{
+            .gpa = gpa,
+            .digest = false,
+            .non_bos_guard = try @import("env_validate.zig").nonBosGuard(),
+            .bias32 = if (try @import("env_validate.zig").bias32File()) |path| try @import("router_bias32.zig").Table.open(a, io, path) else null,
+            .engram_shard_rank = if (engram_wkv_shard) m.tcfg.rank else 0,
+            .engram_shard_world = if (engram_wkv_shard) world else 1,
+            .engram_wkv_fp8 = engram_wkv_fp8,
+            .engram_quant_fn = if (engram_wkv_fp8) m.kernels.ops.engram_fp8.?.quant_w else null,
+        }; // no weights check reads the digests here (load.zig)
+        if (engram_wkv_shard and m.tcfg.rank == 0) std.log.info("engram wkv: output-column sharded across {d} ranks (TF_DSV41_ENGRAM_WKV_SHARD=1)", .{world});
+        if (engram_wkv_fp8 and m.tcfg.rank == 0) std.log.info("engram wkv: quantized to FP8 E4M3 + per-row FP32 scale on upload (TF_DSV41_ENGRAM_WKV_FP8=1)", .{});
         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
-        var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
-        defer if (cache) |*c| c.deinit();
+        if (prepared_boot == null and !cuda_stage.isStaged(o)) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
         var t_build: i96 = 0;
         var t_upload: i96 = 0;
         const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
         const readers = try @import("core").checkpoint_read_ahead.optInReaders();
+        // TF_DSV41_PREPARED_READERS above 1: as many threads read each prepared file straight from the drive
+        if (cache) |*c| c.readers = try @import("sys").environment.read(u32, "TF_DSV41_PREPARED_READERS", 1);
+        const host_gpa = @import("prepared_read.zig").layerAllocator(if (cache) |c| c.readers else 1, gpa);
         for (m.pl.layers, 0..) |*l, i| {
             var reading: @import("core").checkpoint_read_ahead.Scope = .{};
             defer reading.deinit();
-            var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
+            var b: named.Builder = .{ .gpa = host_gpa, .io = io, .pack = &m.pack };
             defer b.deinit();
             var tag_buf: [16]u8 = undefined;
             const tag = try std.fmt.bufPrint(&tag_buf, "L{d}", .{i});
@@ -283,7 +309,7 @@ pub const Model = struct {
             t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
         }
         {
-            var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
+            var b: named.Builder = .{ .gpa = host_gpa, .io = io, .pack = &m.pack };
             defer b.deinit();
             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
             var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
@@ -302,13 +328,21 @@ pub const Model = struct {
             t_build += t1 - t0;
             t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
         }
-        @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
+        if (prepared_boot == null) @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
         const ms = struct {
             fn of(ns: i96) f64 {
                 return @as(f64, @floatFromInt(ns)) / 1e6;
             }
         }.of;
         if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
+        try @import("router_bias32.zig").complete(m.weights.bias32 != null, m.weights.bias32_rows);
+        if (m.weights.bias32 != null) std.log.info("router bias: {d} layers in DeepSeek's own 32 bits, each value the pack's when rounded (TF_DSV41_BIAS32; replies change)", .{m.weights.bias32_rows});
+        try @import("bias_count_open.zig").open(a, io, &m.kernels, &m.weights, m.tcfg.rank);
+        if (try @import("cuda_non_bos_guard.zig").complete(m.weights.non_bos_guard, m.weights.guarded)) |rows|
+            std.log.info("non-BOS guard: {d} experts of {d} layers closed to every row but position 0's, gates checked: {s} (TF_DSV41_NON_BOS_GUARD=1; replies change)", .{ @import("non_bos_guard.zig").spine.len, @import("non_bos_guard.zig").gates.len, rows.words() });
+        if (try @import("serve_knobs.zig").engramX8(&@import("serve_knobs.zig").env)) try @import("engram_x8_load.zig").install(&m.driver, &m.kernels, &m.weights, m.tcfg.rank);
+        if (try @import("serve_knobs.zig").ixWpKernel(&@import("serve_knobs.zig").env)) try @import("ix_wp_load.zig").install(&m.driver, &m.kernels, &m.weights, gpa, m.tcfg.rank);
+        try @import("pfplain_load.zig").install(&m.driver, &m.kernels, &m.weights, &m.cfg, try @import("serve_knobs.zig").pfDensePlain(&@import("serve_knobs.zig").env), gpa, m.tcfg.rank);
         tr.step("weights", cuda.usage(false));
         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
@@ -316,10 +350,19 @@ pub const Model = struct {
         m.runner = .{ .gpa = gpa, .d = &m.driver, .stream = m.stream, .kernels = &m.kernels, .triton = &m.aot, .weights = &m.weights };
         // TF_DSV41_PROFILE=<file>: the served engine's eager windows and prefill segments timed, JSON written at close
         m.runner.prof = if (try @import("profile.zig").Profile.fromEnv(gpa, &m.driver)) |p| p.timer() else null;
+        // TF_DSV41_GRAPH_PROFILE=<file>: the served graphs' launches timed inside them, JSON written at close
+        m.runner.gprof = try @import("graph_prof.zig").GraphProf.fromEnv(gpa, &m.driver);
         const topp = try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
+        // Optional DSpark block width override (TF_DSV41_DSPARK_WIDTH: 1..cfg.dspark_block, 0 = checkpoint default)
+        if (try @import("sys").environment.read(?u32, "TF_DSV41_DSPARK_WIDTH", null)) |dw| {
+            if (dw >= 1 and dw <= m.cfg.dspark_block) {
+                m.cfg.dspark_block = dw;
+                if (m.tcfg.rank == 0) std.log.info("dspark: block width overridden to {d} (TF_DSV41_DSPARK_WIDTH)", .{dw});
+            }
+        }
         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
+        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .engram_wkv_fp8 = engram_wkv_fp8, .bias32 = m.weights.bias32 != null, .non_bos_guard = m.weights.non_bos_guard }, &m.runner, comm);
         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
         cuda_stage.configureForward(&m.f, backbone, o);
         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
@@ -403,6 +446,8 @@ pub const Model = struct {
             if (!quiet) std.log.scoped(.dsv41).warn("sessions: off with {d} live slots (TF_DSV41_SESSION_SLOTS=1 opens them over every slot; the session-slots check has not run on hardware)", .{m.slots});
         if (so.enabled and m.f.kv == null and @import("sys").environment.rawText("TF_DSV41_SESSIONS") != null)
             if (!quiet) std.log.scoped(.dsv41).warn("sessions: off, the store needs the paged pool (TF_DSV41_POOL_TOKENS)", .{});
+        // Sync ranks before boot-time RoCE/mailbox collectives so load skew cannot trip RoCE's 120s timeout.
+        if (world > 1) try comm.barrier();
         if (m.f.kv != null and so.enabled and several_ok) {
             // the drafter's blocks (the snapshot carries their rows: the RAM tier's measure)
             var dsb: [8]u32 = undefined;
@@ -413,6 +458,17 @@ pub const Model = struct {
         m.gt = .{ .f = &m.f, .prefill_rows = o.prefill_rows, .max_rows = nb, .own_prefill = o.own_prefill, .sessions = m.sessions };
         // TF_DSV41_PROMPT_TAIL: the prompt's last token as the first decode row
         m.gt.prompt_tail = try @import("serve_knobs.zig").promptTail(&@import("serve_knobs.zig").env);
+        // TF_DSV41_SESSION_MARKS=1: extra prompt snapshots at the system block's cuts and a rewind point (0090)
+        m.gt.session_marks = try @import("target.zig").GpuTarget.sessionMarksEnv();
+        if (m.gt.session_marks and m.sessions != null and !quiet and m.f.comm.rank() == 0)
+            std.log.scoped(.dsv41).info("sessions: marks on (up to 2 more snapshots a prompt: system block, rewind point)", .{});
+        // TF_DSV41_SESSION_REWIND=1: a changed prompt resumes where it parts from a longer entry of its chat
+        if (m.sessions) |ss| if (so.rewind) {
+            ss.rewind = pf.state(&m.f).mode == .replay;
+            if (!quiet and m.f.comm.rank() == 0) {
+                if (ss.rewind) std.log.scoped(.dsv41).info("sessions: rewind on (a changed prompt resumes at the page it parts at, {d} rows run again)", .{try @import("ced.zig").rewindRows(m.f.cfg)}) else std.log.scoped(.dsv41).warn("sessions: TF_DSV41_SESSION_REWIND=1 needs TF_DSV41_PREFILL=replay; off", .{});
+            }
+        };
         // TF_DSV41_PREFILL=replay (ced.zig): own prefill over [0, n - 1), decoder replay, last token as verify row
         if (pf.state(&m.f).mode == .replay and (!o.own_prefill or m.gt.prompt_tail != .verify)) {
             std.log.scoped(.dsv41).err("TF_DSV41_PREFILL=replay needs TF_DSV41_OWN_PREFILL=1 and TF_DSV41_PROMPT_TAIL=verify, as Python's server (own prefill {}, prompt tail {t})", .{ o.own_prefill, m.gt.prompt_tail });
@@ -511,6 +567,10 @@ pub const Model = struct {
         if (m.runner.prof) |p| {
             m.runner.prof = null;
             p.close(m.io);
+        }
+        if (m.runner.gprof) |p| {
+            m.runner.gprof = null;
+            p.finish(m.io);
         }
         if (m.slot_pass) |x| x.deinit();
         if (m.rows) |b| b.deinit();

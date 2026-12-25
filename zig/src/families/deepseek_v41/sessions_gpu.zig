@@ -40,6 +40,10 @@ pub const Options = struct {
     delta: bool = false,
     /// TF_DSV41_SESSION_SLOTS=1: the store with several live slots too (default off)
     several: bool = false,
+    /// TF_DSV41_SESSION_REWIND=1: a prompt that parts from a longer entry resumes inside it (replay mode; default off)
+    rewind: bool = false,
+    /// TF_DSV41_SESSION_DISK_THREAD=1: files written and read on the store's thread, the wait agreed (session_jobs.zig)
+    disk_thread: bool = false,
 };
 
 fn flag(name: [:0]const u8) !bool {
@@ -48,7 +52,7 @@ fn flag(name: [:0]const u8) !bool {
 
 /// The store's policy from the family's options: an unset residency stays unlimited, as sessions.Policy reads null.
 fn policy(o: Options) sessions.store.Policy {
-    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta };
+    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta, .async_io = o.disk_thread };
 }
 
 test "the default session options keep idle chats unlimited; an explicit 0 keeps none" {
@@ -74,6 +78,13 @@ pub fn optionsFromEnv() !Options {
     o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
     o.delta = try flag("TF_DSV41_SESSION_DELTA");
     o.several = try flag("TF_DSV41_SESSION_SLOTS");
+    o.rewind = try flag("TF_DSV41_SESSION_REWIND");
+    o.disk_thread = try flag("TF_DSV41_SESSION_DISK_THREAD");
+    // the byte budget counts pages a park in flight still holds, so it would evict too much
+    if (o.disk_thread and o.resident_bytes != null) {
+        if (!quiet) std.log.scoped(.dsv41).err("TF_DSV41_SESSION_DISK_THREAD=1 does not go with TF_DSV41_SESSION_RESIDENT_GIB", .{});
+        return error.InvalidEnvironment;
+    }
     return o;
 }
 
@@ -94,18 +105,27 @@ pub const Sessions = struct {
     bounded_bytes: u64,
     /// each slot's committed ids (prefill and kept windows append): a saved entry's ids
     hist: []std.ArrayList(i32),
+    /// each slot's prompt key words (empty: the committed ids are the key; an image prompt's
+    /// rows are keyed by the pictures' content so two different pictures never share a state)
+    keys: []std.ArrayList(u32),
     /// each slot's drafter context start (0 after a reset, pos - n after restoring n rows), for the measure
     ds_valid: []u64,
     measure: kv.sess.Measure,
     /// several slots: the operations run on the activated slot (checked)
     slot_set: ?*slots_mod.SlotSet = null,
     names: std.heap.ArenaAllocator,
-    stats: struct { admits: u64 = 0, spills: u64 = 0, waits: u64 = 0, damaged: u64 = 0 } = .{},
+    stats: struct { admits: u64 = 0, spills: u64 = 0, waits: u64 = 0, damaged: u64 = 0, rewinds: u64 = 0 } = .{},
+    /// TF_DSV41_SESSION_REWIND in replay mode: a prompt that parts from a longer entry resumes there (`findInside`)
+    rewind: bool = false,
     /// several ranks: a restore's verdict agreed (one rank's damaged file sends every rank to a fresh prefill)
     agreement: ?graphs.Agreement = null,
     /// full mode: the drafter's rings ride in the snapshot; a restore sets the pass's context start through `ds_set`
     ds_rings: bool = false,
     ds_set: ?DsSet = null,
+    /// TF_DSV41_SESSION_DISK_THREAD: drive work on the store's thread, its end agreed (session_jobs.zig)
+    disk_thread: bool = false,
+    /// the restore `startRestore` began for the operation at hand
+    restoring: ?*sessions.jobs.Job = null,
 
     pub const DsSet = struct { ctx: *anyopaque, set: *const fn (ctx: *anyopaque, slot: u32, valid: u64) void, get: ?*const fn (*anyopaque, u32) u64 = null };
 
@@ -115,11 +135,13 @@ pub const Sessions = struct {
         if (kx.slots.len != shape.slots) return error.SlotRange;
         const s = try gpa.create(Sessions);
         errdefer gpa.destroy(s);
-        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa) };
+        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .keys = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa) };
         errdefer s.names.deinit();
         const na = s.names.allocator();
         s.hist = try na.alloc(std.ArrayList(i32), shape.slots);
         @memset(s.hist, .empty);
+        s.keys = try na.alloc(std.ArrayList(u32), shape.slots);
+        @memset(s.keys, .empty);
         s.ds_valid = try na.alloc(u64, shape.slots);
         @memset(s.ds_valid, 0);
         // the bounded roles in a fixed order (both ranks); in row mode a slot's bytes are the plan's / S
@@ -182,7 +204,7 @@ pub const Sessions = struct {
             h.update(std.mem.asBytes(&[_]u32{ kx.world, kx.rank, kx.pool.page }));
             const checkpoint = shape.checkpoint orelse return error.MissingCheckpointIdentity;
             const identity = @import("session_identity.zig");
-            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks });
+            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks, .images = f.images, .image_bias = f.image_bias });
             identity.bind(&h, checkpoint, layers, s.pieces, &semantics);
             var full: [32]u8 = undefined;
             h.final(&full);
@@ -192,12 +214,13 @@ pub const Sessions = struct {
         errdefer if (s.disk) |dd| dd.close();
         s.store = try Store.init(gpa, io, &kx.pool, kx.dev.store(), s.disk, policy(o));
         errdefer s.store.deinit();
+        s.disk_thread = o.disk_thread and s.disk != null;
         if (f.comm.world() > 1) s.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
         if (s.disk != null) {
             const kept = if (s.agreement) |*a| try s.store.reconcileSplit(a.peer()) else try s.store.reconcile();
             if (!quiet and kept > 0 and f.comm.rank() == 0) std.log.scoped(.dsv41).info("sessions: reconciled {d} saved conversations from NVMe", .{kept});
         }
-        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn };
+        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn, .rewind = rewindFn };
         return s;
     }
 
@@ -233,15 +256,29 @@ pub const Sessions = struct {
         _ = try s.restoreAs(id, want, if (ids.len > 0) p else null);
     }
 
-    /// A follower: the leader's admission (forward.zig op_sess_admit: [op, need, n, spilled ids...]).
+    fn rewindFn(ptr: *anyopaque, id: u32, want: fwd.Forward.Want, ids: []const i64) anyerror!void {
+        const s: *Sessions = @ptrCast(@alignCast(ptr));
+        const p = try s.gpa.alloc(u32, ids.len);
+        defer s.gpa.free(p);
+        for (ids, p) |t, *y| y.* = @intCast(t);
+        _ = try s.rewindAs(id, want, p);
+    }
+
+    /// A follower: the leader's admission (forward.zig op_sess_admit: [op, need, n, key_len, key..., spilled ids...]).
     fn admitFn(ptr: *anyopaque, msg: []const i64) anyerror!void {
         const s: *Sessions = @ptrCast(@alignCast(ptr));
-        if (msg.len < 3) return error.BadPlan;
+        if (msg.len < 4 or msg[1] < 0 or msg[2] < 0 or msg[3] < 0) return error.BadPlan;
         const n: usize = @intCast(msg[2]);
-        if (msg.len != 3 + n) return error.BadPlan;
+        const kn: usize = @intCast(msg[3]);
+        if (kn > msg.len or n > msg.len or msg.len != 4 + kn + n) return error.BadPlan;
+        if (msg[1] > std.math.maxInt(u32)) return error.BadPlan;
+        try s.setKeyMsg(msg[4 .. 4 + kn]);
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(s.gpa);
-        for (msg[3..]) |x| try ids.append(s.gpa, @intCast(x));
+        for (msg[4 + kn ..]) |x| {
+            if (x < 0 or x > std.math.maxInt(u32)) return error.BadPlan;
+            try ids.append(s.gpa, @intCast(x));
+        }
         try s.applyAdmit(@intCast(msg[1]), ids.items);
     }
 
@@ -260,6 +297,7 @@ pub const Sessions = struct {
         s.store.deinit();
         if (s.disk) |d| d.close();
         for (s.hist) |*h| h.deinit(s.gpa);
+        for (s.keys) |*k| k.deinit(s.gpa);
         s.names.deinit();
         s.gpa.destroy(s);
     }
@@ -275,10 +313,37 @@ pub const Sessions = struct {
         if (ss.active != s.cur()) return error.SlotNotActive;
     }
 
+    /// The active slot's prompt key words (empty: the committed ids are the key). One copy per slot.
+    pub fn setKey(s: *Sessions, key: ?[]const u32) !void {
+        const k = &s.keys[s.cur()];
+        k.clearRetainingCapacity();
+        const src = key orelse return;
+        try k.ensureUnusedCapacity(s.gpa, src.len);
+        for (src) |w| {
+            if (w > std.math.maxInt(i32)) return error.BadToken;
+            k.appendAssumeCapacity(@intCast(w));
+        }
+    }
+
+    /// A follower's key words from the leader's admission message.
+    fn setKeyMsg(s: *Sessions, words: []const i64) !void {
+        const k = &s.keys[s.cur()];
+        k.clearRetainingCapacity();
+        try k.ensureUnusedCapacity(s.gpa, words.len);
+        for (words) |x| {
+            if (x < 0 or x > std.math.maxInt(i32)) return error.BadToken;
+            k.appendAssumeCapacity(@intCast(x));
+        }
+    }
+
     /// Slot `slot` committed `ids` (prefill segments and kept windows on the active slot; row windows by slot).
+    /// Rows inside the active prompt key commit as its key words; rows past it as their ids.
     pub fn commitAt(s: *Sessions, slot: u32, ids: []const u32) !void {
         try s.reserveAt(slot, ids);
-        for (ids) |t| s.hist[slot].appendAssumeCapacity(@intCast(t));
+        const h = &s.hist[slot];
+        const base = h.items.len;
+        const key = s.keys[slot].items;
+        for (ids, 0..) |t, i| s.hist[slot].appendAssumeCapacity(@intCast(kv.vision_pieces.commitWord(key, base + i, t)));
     }
 
     pub fn reserveAt(s: *Sessions, slot: u32, ids: []const u32) !void {
@@ -380,7 +445,7 @@ pub const Sessions = struct {
         };
         try s.reset();
         // the residency budget past the save: the least recently used chats parked (streamed) or dropped
-        try s.store.settleAll();
+        try s.settleParks();
         return id;
     }
 
@@ -398,8 +463,39 @@ pub const Sessions = struct {
             Snap.release(snap);
             return e;
         };
-        try s.store.settleAll();
+        try s.settleParks();
         return id;
+    }
+
+    fn agreeing(s: *Sessions) ?lockstep.Agree {
+        const x = (if (s.agreement) |*a| a else return null).agree();
+        return .{ .ctx = x.ctx, .all = x.all };
+    }
+
+    /// The files this operation parked: written already, or waited for together with the other ranks.
+    fn settleParks(s: *Sessions) !void {
+        if (!s.disk_thread) return s.store.settleAll();
+        try @import("session_jobs.zig").settle(&s.store, s.agreeing(), s.io, s.f.comm.rank());
+    }
+
+    /// A restore's or rewind's file read begun, and every rank's waited for; what this rank could not begin is its verdict.
+    fn startRestore(s: *Sessions, id: u32, want: ?fwd.Forward.Want) !void {
+        const begun: anyerror!void = s.beginRestore(id, want);
+        try @import("session_jobs.zig").wait(&s.store, s.agreeing(), s.io);
+        return begun;
+    }
+
+    fn beginRestore(s: *Sessions, id: u32, want: ?fwd.Forward.Want) !void {
+        if (want) |w| try w.check(&s.store.index, id);
+        if (!s.store.entry(id).ram) s.restoring = try s.store.beginRestore(id, s.kx.slot);
+    }
+
+    /// A begun restore the operation did not take (it was refused first): settled, its rows dropped with the slot's.
+    fn dropRestoring(s: *Sessions) !void {
+        const j = s.restoring orelse return;
+        s.restoring = null;
+        var r = (s.store.settle(j) catch |e| return if (lockstep.isFatal(e)) e else {}) orelse return;
+        r.deinit(s.gpa);
     }
 
     /// sessions.Entry.kind: a prompt's replay point (a turn's end is 0)
@@ -415,22 +511,41 @@ pub const Sessions = struct {
         try s.kx.release();
         s.f.slot = .{};
         s.hist[s.cur()].clearRetainingCapacity();
+        s.keys[s.cur()].clearRetainingCapacity();
         s.ds_valid[s.cur()] = 0;
     }
 
     /// Admits the request, then restores the longest entry strictly prefixing `prompt`; its position (0: none).
     pub fn resume_(s: *Sessions, prompt: []const u32, max_new: ?u64) !u64 {
         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
-        return (try @import("request_admission.zig").resumeRequest(s, prompt, max_new orelse 0)).at;
+        return (try @import("request_admission.zig").resumeRequest(s, prompt, &.{}, max_new orelse 0)).at;
     }
 
-    /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill), null: none.
-    pub fn find(s: *Sessions, prompt: []const u32) !?sessions.store.Hit {
+    /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill) and ends outside every
+    /// image of `spans` (the prompt's, kv/vision_pieces.zig `findOutside`), null: none.
+    pub fn find(s: *Sessions, prompt: []const u32, spans: []const [2]u64) !?sessions.store.Hit {
         const ids = try s.gpa.alloc(i32, prompt.len);
         defer s.gpa.free(ids);
         for (ids, prompt) |*d, t| d.* = @intCast(t);
-        const h = (try s.store.find(s.tag(), ids)) orelse return null;
-        return if (h.pos >= prompt.len) null else h;
+        const h = try kv.vision_pieces.findOutside(&s.store, s.tag(), ids, spans);
+        const whole: ?sessions.store.Hit = if (h) |x| (if (x.pos >= prompt.len) null else x) else null;
+        return (try s.findInside(ids, spans, if (whole) |x| x.pos else 0)) orelse whole;
+    }
+
+    /// TF_DSV41_SESSION_REWIND: where the prompt parts from a longer entry (`pos` below the entry's own), when that saves
+    /// more rows past `at` (the longest whole entry's end) than the rewind runs again; no image row among those.
+    fn findInside(s: *Sessions, ids: []const i32, spans: []const [2]u64, at: u64) !?sessions.store.Hit {
+        if (!s.rewind or ids.len == 0) return null;
+        const rows: u64 = try ced.rewindRows(s.f.cfg);
+        var end: u64 = ids.len - 1; // a row must remain to prefill
+        const hit = while (true) {
+            const x = (try s.store.findInside(s.tag(), ids, end, at + 2 * rows)) orelse return null;
+            end = for (spans) |sp| {
+                if (sp[0] < x.pos and sp[1] > x.pos - rows - eh.max_ngram) break sp[0];
+            } else break x;
+        };
+        s.store.last.resumed = @intCast(hit.pos);
+        return hit;
     }
 
     /// The pool decision for a request (kv/sess.zig `admit`; the round planner's: kv/sched.zig).
@@ -444,7 +559,7 @@ pub const Sessions = struct {
     pub fn resumePlanned(s: *Sessions, prompt: []const u32, need: u32, hit: ?sessions.store.Hit, spills: []const u32, miss: sessions.store.Miss) !Resumed {
         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
         s.stats.admits += 1;
-        try s.f.sendSessAdmit(need, spills);
+        try s.f.sendSessAdmit(need, spills, s.keys[s.cur()].items);
         try s.applyAdmit(need, spills);
         s.ds_valid[s.cur()] = 0;
         var r = try s.resumeHit(prompt, hit);
@@ -455,6 +570,16 @@ pub const Sessions = struct {
     fn resumeHit(s: *Sessions, prompt: []const u32, hit: ?sessions.store.Hit) !Resumed {
         const h = hit orelse return .{};
         const n = prompt.len;
+        if (h.pos < s.store.entry(h.id).pos) {
+            const e = s.store.entry(h.id);
+            const inside: fwd.Forward.Want = .{ .pos = e.pos, .key = e.key };
+            const to = prompt[0..@intCast(h.pos)];
+            try s.f.sendRewind(h.id, inside, to);
+            if (!try s.rewindAs(h.id, inside, to)) return .{ .damaged = true };
+            s.stats.rewinds += 1;
+            std.log.scoped(.dsv41).info("sessions: slot {d} resumed {d} of {d} prompt tokens inside an entry of {d} from {s}", .{ s.cur(), h.pos, n, inside.pos, if (h.ram) "RAM" else "NVMe" });
+            return .{ .at = h.pos };
+        }
         // out of RAM no tokens are indexed: the history is the prompt's prefix
         const ids: ?[]const u32 = if (s.store.entry(h.id).ram) null else prompt[0..@intCast(h.pos)];
         const want: fwd.Forward.Want = .{ .pos = h.pos, .key = s.store.entry(h.id).key };
@@ -466,7 +591,7 @@ pub const Sessions = struct {
 
     fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
         for (spills) |id| _ = try s.store.evict(id);
-        try s.store.settleAll();
+        if (spills.len > 0) try s.settleParks();
         s.stats.spills += spills.len;
         s.kx.slot.reserve(need);
     }
@@ -480,26 +605,69 @@ pub const Sessions = struct {
         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
         try s.active();
         const pos = if (want) |w| w.pos else s.store.entry(id).pos;
-        const g: ?lockstep.Agree = if (s.agreement) |*a| blk: {
-            const x = a.agree();
-            break :blk .{ .ctx = x.ctx, .all = x.all };
-        } else null;
-        if (!try lockstep.agreed(g, s.restoreOn(id, want, ids), "a session restore", s.f.comm.rank())) {
+        const begun: anyerror!void = if (s.disk_thread) s.startRestore(id, want) else {};
+        const got: anyerror!void = if (begun) |_| s.restoreOn(id, want, ids) else |e| e;
+        if (!try lockstep.agreed(s.agreeing(), got, "a session restore", s.f.comm.rank())) {
+            try s.dropRestoring();
             try s.kx.truncate(0);
             s.f.slot = .{};
             s.hist[s.cur()].clearRetainingCapacity();
             s.ds_valid[s.cur()] = 0;
             // a cache miss from here: the entry out of RAM and its file deleted, on every rank alike
-            if (s.store.index.has(id)) {
-                if (s.store.entry(id).ram) try s.store.drop(id);
-                if (s.store.entry(id).live) try s.store.forget(id);
-            }
+            try s.store.forgetDamaged(id, want);
             s.stats.damaged += 1;
             if (!quiet) std.log.scoped(.dsv41).warn("sessions: slot {d}: the entry of {d} tokens did not come back; its prompt prefills from 0", .{ s.cur(), pos });
             return false;
         }
         try s.kx.dev.syncTables();
         return true;
+    }
+
+    /// The first `ids.len` rows of the longer entry `id` into the empty slot, then the passes that rebuild the state a
+    /// snapshot there would hold (every rank, in lockstep); false: not back on some rank, so a miss everywhere.
+    pub fn rewindAs(s: *Sessions, id: u32, want: fwd.Forward.Want, ids: []const u32) !bool {
+        if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
+        try s.active();
+        const begun: anyerror!void = if (s.disk_thread) s.startRestore(id, want) else {};
+        const got: anyerror!void = if (begun) |_| s.rewindOn(id, want, ids) else |e| e;
+        if (!try lockstep.agreed(s.agreeing(), got, "a session rewind", s.f.comm.rank())) {
+            try s.dropRestoring();
+            try s.kx.truncate(0);
+            s.f.slot = .{};
+            s.hist[s.cur()].clearRetainingCapacity();
+            s.ds_valid[s.cur()] = 0;
+            // as restoreAs: a cache miss from here, the entry gone on every rank alike
+            try s.store.forgetDamaged(id, want);
+            s.stats.damaged += 1;
+            if (!quiet) std.log.scoped(.dsv41).warn("sessions: slot {d}: no resume at {d} inside the entry of {d} tokens; its prompt prefills from 0", .{ s.cur(), ids.len, want.pos });
+            return false;
+        }
+        try s.kx.dev.syncTables();
+        try pf.rewind(s.f, ids[@intCast(s.f.slot.pos)..]);
+        if (s.f.slot.pos != ids.len) return error.RestoredPosition;
+        return true;
+    }
+
+    /// This rank's pages for `rewindAs`; the slot stands where the passes start, its history up to there.
+    fn rewindOn(s: *Sessions, id: u32, want: fwd.Forward.Want, ids: []const u32) !void {
+        try want.check(&s.store.index, id);
+        const rows = try ced.rewindRows(s.f.cfg);
+        if (ids.len <= rows + eh.max_ngram) return error.BadLength;
+        const from = ids.len - rows;
+        const words = try s.gpa.alloc(i32, ids.len);
+        defer s.gpa.free(words);
+        for (ids, words) |t, *w| w.* = @intCast(t);
+        if (!try s.store.sharesPages(id, words)) return error.NotTheEntry;
+        if (s.store.entry(id).ram) try s.store.adoptRam(id, s.kx.slot, ids.len) else {
+            try s.restoreDisk(id);
+            try s.kx.truncate(ids.len);
+        }
+        const h = &s.hist[s.cur()];
+        try h.resize(s.gpa, from);
+        @memcpy(h.items, words[0..from]);
+        s.f.slot = .{ .pos = from };
+        if (s.f.engram) |e| pf.tailOf(&s.f.slot, ids[0..from], e.max_ngram - 1);
+        s.ds_valid[s.cur()] = 0;
     }
 
     /// This rank's restore of `id`: pages and bounded state (RAM or NVMe), the position, the slot's history.
@@ -524,7 +692,8 @@ pub const Sessions = struct {
     }
 
     fn restoreDisk(s: *Sessions, id: u32) !void {
-        const j = try s.store.beginRestore(id, s.kx.slot);
+        const j = s.restoring orelse try s.store.beginRestore(id, s.kx.slot);
+        s.restoring = null;
         var restored = (try s.store.settle(j)) orelse return error.BadBlob;
         defer restored.deinit(s.gpa);
         try s.uploadBlobs(restored.blobs);

@@ -42,13 +42,7 @@ pub const Plan = struct {
             .t, .opaque_table => |t| switch (t.role) {
                 .buf => |r| {
                     const n = extent(t);
-                    if (n == 0) return;
-                    const g = try p.sizes.getOrPut(p.a, r);
-                    if (!g.found_existing) {
-                        g.key_ptr.* = try p.a.dupe(u8, r);
-                        g.value_ptr.* = 0;
-                    }
-                    g.value_ptr.* = @max(g.value_ptr.*, n);
+                    if (n > 0) try p.hold(r, n);
                 },
                 .weight => |w| {
                     const g = try p.weights.getOrPut(p.a, w);
@@ -58,6 +52,16 @@ pub const Plan = struct {
             },
             else => {},
         }
+    }
+
+    /// Role `r` at `n` bytes or more.
+    pub fn hold(p: *Plan, r: []const u8, n: u64) !void {
+        const g = try p.sizes.getOrPut(p.a, r);
+        if (!g.found_existing) {
+            g.key_ptr.* = try p.a.dupe(u8, r);
+            g.value_ptr.* = 0;
+        }
+        g.value_ptr.* = @max(g.value_ptr.*, n);
     }
 
     /// Takes every role of `cs` into the plan (call once a row bucket).

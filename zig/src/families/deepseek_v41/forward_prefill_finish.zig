@@ -45,8 +45,10 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
         @memcpy(t.ids[0..t.len], f.slot.tail[0..t.len]);
         try all.appendSlice(a, sg.ids);
     }
-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return error.Unsupported;
-    const cs = try block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, layers, spans, if (replay) .encoder else .whole);
+    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return error.Unsupported;
+    const plain = try block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, layers, spans, if (replay) .encoder else .whole);
+    // TF_DSV41_SHORT_JOIN: under a piece's own names (planPrograms); the run is never cut
+    const cs = if (f.opts.short_join > 0) try @import("turns.zig").own(&st.turns, a, plain) else plain;
     try ready(f);
     // the pages of every segment's positions, before any launch (each on its slot's table)
     if (f.kv) |kx| {
@@ -60,13 +62,14 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
     var m: Multi = .{ .segs = segs, .row0 = row0, .tails = tails, .ids = all.items };
     f.multi = &m;
     defer f.multi = null;
+    errdefer f.slot.pending = null; // refused before a launch: every chat's slot stays as it was
     try enterRun(f, &m);
     st.layers = layers;
     st.moe = 0;
     st.taps_rows = 0;
     f.runner.glue = .{ .ctx = f, .run = glueFn };
     try longpf.window(&st.long, f.gpa, f.runner, f.kv, segs[0].start, cs);
-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(all.items.len), false);
+    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(all.items.len), segs[0].start, false);
     // each slot keeps its segment (carries, Engram tail, position, stash ids)
     for (segs, row0) |sg, r0| {
         try sw.run(sw.ctx, sg.slot);
@@ -92,7 +95,7 @@ pub fn runnable(f: *Forward, segs: []const MultiSeg) !bool {
         sp.* = .{ .slot = sg.slot, .start = @intCast(sg.start), .n = @intCast(sg.ids.len) };
         try all.appendSlice(a, sg.ids);
     }
-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
+    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return false;
     _ = block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, layers, spans, if (replay) .encoder else .whole) catch |e| switch (e) {
         error.Unsupported => return false,
         else => return e,
@@ -114,7 +117,7 @@ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
         sp.* = .{ .slot = sg.slot, .start = @intCast(sg.start), .n = @intCast(sg.ids.len) };
         try all.appendSlice(a, sg.ids);
     }
-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
+    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return false;
     _ = block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, try decoderLayers(f, try f.backbone(a)), spans, .decoder) catch |e| switch (e) {
         error.Unsupported => return false,
         else => return e,
@@ -160,13 +163,14 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
     var m: Multi = .{ .segs = segs, .row0 = row0, .tails = tails, .ids = all.items };
     f.multi = &m;
     defer f.multi = null;
+    errdefer f.slot.pending = null; // refused before a launch: every chat's slot stays as it was
     try enterRun(f, &m);
     st.layers = layers;
     st.moe = 0;
     st.taps_rows = 0;
     f.runner.glue = .{ .ctx = f, .run = glueFn };
     try longpf.window(&st.long, f.gpa, f.runner, f.kv, segs[0].start, cs);
-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(m.ids.len), true);
+    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(m.ids.len), segs[0].start, true);
     for (segs, row0, out[0..slots.len]) |sg, r0, *o| {
         try sw.run(sw.ctx, sg.slot);
         f.slot.pending = null;
@@ -213,7 +217,7 @@ pub fn finish(f: *Forward) !void {
     st.moe = 0;
     f.runner.glue = .{ .ctx = f, .run = glueFn };
     try longpf.window(&st.long, f.gpa, f.runner, f.kv, t.r0, cs);
-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(t.m), true);
+    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(t.m), t.r0, true);
     f.last_rows = 0;
     // TF_DSV41_PF_4K: the prompt is prefilled, its workspace goes back (TF_DSV41_STREAM_LAZY: and its stream scratch)
     try k4Release(f);

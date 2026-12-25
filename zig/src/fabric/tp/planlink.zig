@@ -4,6 +4,7 @@ const log = @import("log.zig");
 const sock = @import("sock.zig");
 const builtin = @import("builtin");
 const config = @import("config.zig");
+const plan_draw = @import("plan_draw.zig");
 const linux = std.os.linux;
 
 pub const max_ranks = 64;
@@ -41,6 +42,8 @@ pub const PlanLink = struct {
     pin: ?config.PlanPin = null,
     avoid: ?u32 = null,
     pinned: bool = false,
+    /// the follower has said which CPU its plans arrive on: whether that CPU may sleep decides up to 0.7 ms a plan (plan_draw.zig)
+    told: bool = false,
     /// rank 0: plans held for the next send (`hold`), each as [len, plan...]; `held_n` of them
     held: [hold_words]i64 = undefined,
     held_len: usize = 0,
@@ -198,6 +201,14 @@ pub const PlanLink = struct {
         if (p.spin_ns > 0) p.spin();
         var len: u32 = undefined;
         sock.recvExact(p.fds[0], std.mem.asBytes(&len), null) catch return error.PeerClosed;
+        if (!p.told) {
+            p.told = true;
+            if (plan_draw.incomingCpu(p.fds[0])) |cpu| {
+                const mine = pinned_cpu.load(.acquire);
+                const spins: plan_draw.Wanted = .{ .plan = if (p.spin_ns > 0 and mine >= 0) @intCast(mine) else null, .proxy = p.avoid };
+                log.info("[tensorfold] tp: plan link rank {d}: plans arrive on CPU {d}: {s}", .{ p.rank, cpu, plan_draw.groupOf(cpu, spins, plan_draw.isSpark(&capacity)).text() });
+            }
+        }
         if (len % 8 != 0) return error.PeerClosed; // not a frame boundary: the stream is lost
         return len / 8;
     }
@@ -322,6 +333,7 @@ test "plans arrive whole and in order; a closed rank 0 ends the follower" {
     try lead.send(&.{});
     var buf: [8192]i64 = undefined;
     try std.testing.expectEqualSlices(i64, &.{ 0x504C414E, 2, 1 }, try follow.recv(&buf));
+    try std.testing.expect(follow.told);
     try std.testing.expectEqualSlices(i64, &big, try follow.recv(&buf));
     try std.testing.expectEqual(@as(usize, 0), (try follow.recv(&buf)).len);
     try std.testing.expectError(error.NotRankZero, follow.send(&.{1}));
@@ -362,7 +374,9 @@ test "an admission-sized plan (1.2M words) arrives whole through the growable pa
     const t = try std.Thread.spawn(.{}, Send.go, .{ &lead, prompt });
     var buf: std.ArrayList(i64) = .empty;
     defer buf.deinit(gpa);
+    try std.testing.expect(!follow.told);
     try std.testing.expectEqualSlices(i64, &.{ 0x504C414E, 3, 20 }, try follow.recvGrow(gpa, &buf));
+    try std.testing.expect(follow.told); // the server's follower reads here: its start line comes with the first plan
     try std.testing.expectEqualSlices(i64, prompt, try follow.recvGrow(gpa, &buf));
     try std.testing.expectEqualSlices(i64, &.{ 0x504C414E, 3, 21 }, try follow.recvGrow(gpa, &buf));
     t.join();

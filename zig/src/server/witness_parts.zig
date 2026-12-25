@@ -140,6 +140,14 @@ pub fn preparation(a: Allocator, config: Config, text: model_text.Text) ![32]u8 
         field(&h, try std.fmt.bufPrint(&buf, "{d}", .{config.confidential_keep_seconds})); // #6460: the keep bound binds too
     }
     if (config.clamp_max_tokens) field(&h, "clamp_max_tokens"); // only when on, so every digest without it stays the same
+    if (config.thinking_budget_low > 0) {
+        field(&h, "thinking_budget_low");
+        field(&h, try std.fmt.bufPrint(&buf, "{d}", .{config.thinking_budget_low}));
+    }
+    if (config.thinking_budget_medium > 0) {
+        field(&h, "thinking_budget_medium");
+        field(&h, try std.fmt.bufPrint(&buf, "{d}", .{config.thinking_budget_medium}));
+    }
     return h.finalResult();
 }
 

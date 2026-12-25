@@ -20,6 +20,7 @@ pub const group = @import("group.zig");
 pub const mailbox = @import("mailbox.zig");
 pub const hybrid = @import("hybrid.zig");
 pub const roce = @import("roce.zig");
+pub const roce_trace = @import("roce_trace.zig");
 pub const roce_multi = @import("roce_multi.zig");
 pub const roce_suite_policy = @import("roce_suite_policy.zig");
 pub const RoceLink = @import("roce_link.zig").Link;
@@ -27,6 +28,7 @@ pub const roce_verbs = @import("roce_verbs.zig");
 pub const roce_pick = @import("roce_pick.zig");
 pub const planlink = @import("planlink.zig");
 pub const Verbs = @import("verbs").Verbs;
+pub const verbs_abi = @import("verbs").abi;
 
 pub const Collective = collective.Collective;
 pub const DType = collective.DType;
@@ -53,7 +55,11 @@ pub const Session = struct {
         const cfg = requested.resolved();
         var b = try Bootstrap.open(cfg);
         defer b.close();
-        try b.agree(&cfg.digest(), "settings (TF_TP_WORLD, TF_COMM_BACKEND, TF_TP_MAILBOX_MAX_KB, TF_TP_ROCE_RELAY_MAX_KB, TF_TP_ROCE_CHUNKED_KB, TF_TP_FAILFAST, TF_TP_ROCE_WIRE / _FALLBACK, TF_GRAPH_CACHE)");
+        b.agree(&cfg.digest(), "settings (TF_TP_WORLD, TF_COMM_BACKEND, TF_TP_MAILBOX_MAX_KB, TF_TP_ROCE_RELAY_MAX_KB, TF_TP_ROCE_CHUNKED_KB, TF_TP_FAILFAST, TF_TP_ROCE_WIRE / _FALLBACK, TF_GRAPH_CACHE, the family's own)") catch |e| {
+            // the digest does not say which: each rank names its own, the two logs side by side show it
+            if (e == error.Mismatch) log.err("tp: rank {d} refuses to start: the ranks' settings differ; this rank's family settings: {s}", .{ cfg.rank, if (cfg.family_settings.len == 0) "none" else cfg.family_settings });
+            return e;
+        };
         var diag = cuda.p2p_report.begin(cfg.rank, cfg.world);
         defer diag.end();
         var lib = try cuda.nccl.Library.openPath(cfg.nccl_lib);
@@ -101,7 +107,9 @@ pub const Session = struct {
         var specs: [roce_verbs.max_hcas]roce_verbs.HcaSpec = undefined;
         var n_specs: usize = 0;
         if (cfg.roce_wire == .verbs) n_specs = try roce_pick.resolve(cfg, b, &specs);
-        const opts: roce.Options = .{ .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n_specs], .traffic_class = cfg.roce_tc, .cpu = cfg.roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks };
+        // a trace that cannot be written fails the boot (never the fallback below)
+        const trace_: ?roce_trace.Trace = if (cfg.roce_trace) |p| try roce_trace.Trace.init(p, cfg.rank, roce_trace.default_records) else null;
+        const opts: roce.Options = .{ .trace = trace_, .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n_specs], .traffic_class = cfg.roce_tc, .cpu = cfg.roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks };
         const r = roce.Roce.init(d, b, image, opts) catch |e| return s.roceFallback(e);
         s.roce = r;
         if (cfg.roce_chunked_bytes > 0 and !r.chunk_abi) {
@@ -224,7 +232,9 @@ test {
     _ = roce_verbs;
     _ = roce_pick;
     _ = planlink;
+    _ = @import("plan_draw.zig");
     _ = @import("roce_guard.zig");
+    _ = @import("roce_trace.zig");
     _ = @import("roce_multi_guard.zig");
     _ = @import("roce_multi_pairs.zig");
     _ = @import("roce_verbs_test.zig");
@@ -243,4 +253,5 @@ test {
     _ = @import("fate_test.zig");
     _ = @import("sealed_test.zig");
     _ = @import("fate_lifetime_test.zig");
+    _ = @import("threads.zig");
 }

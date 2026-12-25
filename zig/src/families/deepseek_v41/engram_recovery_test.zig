@@ -15,6 +15,7 @@ const Fake = struct {
     want: std.ArrayList(u32) = .empty,
     lut: *[65536]u16,
     cap: u32 = 16,
+    patience: u8 = 1,
     fail_drain: bool = true,
     submitted: usize = 0,
     pub const rows = production.Rows.rows;

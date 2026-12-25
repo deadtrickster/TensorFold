@@ -8,6 +8,8 @@ const buffers = @import("buffers.zig");
 const load = @import("cuda_weights.zig");
 const tc = @import("triton_call.zig");
 const rp = dk.replay;
+const mk = @import("marks.zig");
+const gp = @import("graph_prof.zig");
 
 /// A call timer behind the runner (profile.zig's Profile.timer); its methods forward to the timer's own.
 pub const Timer = struct {
@@ -17,7 +19,7 @@ pub const Timer = struct {
     pub const VTable = struct {
         begin: *const fn (ptr: *anyopaque) void,
         beginPrefill: *const fn (ptr: *anyopaque) void,
-        prefillRows: *const fn (ptr: *anyopaque, rows: u64, tail: bool) void,
+        prefillRows: *const fn (ptr: *anyopaque, rows: u64, start: u64, tail: bool) anyerror!void,
         before: *const fn (ptr: *anyopaque, s: cuda.Stream, c: *const calls.Call) anyerror!void,
         after: *const fn (ptr: *anyopaque, s: cuda.Stream) anyerror!void,
         end: *const fn (ptr: *anyopaque, s: cuda.Stream) anyerror!void,
@@ -30,8 +32,8 @@ pub const Timer = struct {
     pub fn beginPrefill(t: Timer) void {
         t.vtable.beginPrefill(t.ptr);
     }
-    pub fn prefillRows(t: Timer, rows: u64, tail: bool) void {
-        t.vtable.prefillRows(t.ptr, rows, tail);
+    pub fn prefillRows(t: Timer, rows: u64, start: u64, tail: bool) !void {
+        return t.vtable.prefillRows(t.ptr, rows, start, tail);
     }
     pub fn before(t: Timer, s: cuda.Stream, c: *const calls.Call) !void {
         return t.vtable.before(t.ptr, s, c);
@@ -72,6 +74,12 @@ pub const Runner = struct {
     dfr: ?*Side = null,
     /// TF_DSV41_DRAFT_OVERLAP: the event a row window records after its last "w.taps" writer, for the next window only
     taps_mark: ?TapsMark = null,
+    /// TF_DSV41_GRAPH_MARKS: the row windows' timing marks (marks.zig); null: off
+    marks: ?*mk.Marks = null,
+    /// TF_DSV41_GRAPH_PROFILE: every launch of the decode and draft graphs timed inside them (graph_prof.zig); null: off
+    gprof: ?*gp.GraphProf = null,
+    /// the index `cs[0]` holds in the window's own program (a split window's second graph continues it)
+    mark_base: u32 = 0,
     /// Runner.guard: the programs (programKey) whose every Triton call the AOT set resolved
     verified: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Runner.guard: each Triton function's runtime parameters (built at the first window)
@@ -173,6 +181,8 @@ pub const Runner = struct {
             at += std.mem.alignForward(u64, v, 256);
         }
         r.scratch = try cuda.DeviceBuffer.alloc(r.d, 64 << 20);
+        // the zeros above are on the default stream; what is uploaded next goes on the runner's, which does not wait for it
+        try r.d.synchronize();
     }
 
     /// A role's device address (state.zig and the glue write through it).
@@ -314,7 +324,7 @@ pub const Runner = struct {
         try r.stream.wait(p.join);
     }
 
-    fn dropForks(r: *Runner) void {
+    pub fn dropForks(r: *Runner) void {
         if (r.l2pf) |p| p.open = false;
         if (r.br) |b| b.open = false;
         if (r.dfr) |d| d.open = false;
@@ -348,11 +358,37 @@ pub const Runner = struct {
         if ((try syncEach())) return r.windowChecked(cs);
         errdefer r.dropForks(); // a failed window (or capture) leaves no fork for the next one to join
         const mark = r.markAt(cs);
+        if (r.gprof) |p| p.begin();
         for (cs, 0..) |*c, i| {
+            try r.markDue(@intCast(i));
+            if (r.gprof != null) try r.profBefore(c);
             try r.issue(c);
+            if (r.gprof != null) try r.profAfter(c);
             if (i == mark) try r.recordMark(c);
         }
         try r.join();
+        try r.markDue(@intCast(cs.len));
+        if (r.gprof) |p| try p.record(r.stream, .end, null);
+    }
+
+    /// TF_DSV41_GRAPH_PROFILE: the stream a call's own launches go to (`issue`'s choice), and its kind.
+    fn profOf(r: *const Runner, c: *const calls.Call) struct { cuda.Stream, gp.Kind } {
+        if (c.side) if (r.br) |b| return .{ b.stream, .side };
+        if (c.defer_side) if (r.dfr) |d| return .{ d.stream, .late };
+        const side = c.join and r.br != null;
+        const late = c.defer_join and r.dfr != null;
+        if (side or late) return .{ r.stream, if (side and late) .join_both else if (side) .join else .join_late };
+        return .{ r.stream, if (std.mem.startsWith(u8, c.name, "tf_dsv41_l2p")) .prefetch else .main };
+    }
+
+    fn profBefore(r: *Runner, c: *const calls.Call) !void {
+        const s, const kind = r.profOf(c);
+        if (kind != .side and kind != .late) try r.gprof.?.record(s, kind, c);
+    }
+
+    fn profAfter(r: *Runner, c: *const calls.Call) !void {
+        const s, const kind = r.profOf(c);
+        if (kind == .side or kind == .late) try r.gprof.?.record(s, kind, c);
     }
 
     /// Issues `cs` on `stream` instead of the runner's (a drafter program beside a row window); nothing joins.
@@ -382,9 +418,18 @@ pub const Runner = struct {
         m.recorded += 1;
     }
 
+    /// TF_DSV41_GRAPH_MARKS: records the mark the plan places before call `i` of the window (marks.zig, run.mark_base).
+    fn markDue(r: *Runner, i: u32) !void {
+        const m = r.marks orelse return;
+        if (!m.armed or !mk.Plan.due(&m.p, m.next, r.mark_base, i)) return;
+        try mk.Marks.record(m.all[m.next], r.stream);
+        m.next += 1;
+    }
+
     fn windowChecked(r: *Runner, cs: []const calls.Call) !void {
         const mark = r.markAt(cs);
         for (cs, 0..) |*c, i| {
+            try r.markDue(@intCast(i));
             r.issue(c) catch |e| {
                 std.log.err("sync-each: call {d}/{d} {s} failed to issue ({t})", .{ i, cs.len, c.name, e });
                 return e;
@@ -396,6 +441,7 @@ pub const Runner = struct {
             };
         }
         try r.join();
+        try r.markDue(@intCast(cs.len));
     }
 
     /// An eager decode window, each call timed when TF_DSV41_PROFILE is set (never inside a graph capture).
@@ -408,11 +454,13 @@ pub const Runner = struct {
         const mark = r.markAt(cs);
         for (cs, 0..) |*c, i| {
             try p.before(r.stream, c);
+            try r.markDue(@intCast(i));
             try r.issue(c);
             if (i == mark) try r.recordMark(c);
             try p.after(r.stream);
         }
         try r.join();
+        try r.markDue(@intCast(cs.len));
         try p.end(r.stream);
     }
 };

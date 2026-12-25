@@ -88,9 +88,14 @@ pub const Record = extern struct {
 const Hca = struct {
     ctx: *abi.Context,
     pd: *abi.Pd,
+    td: ?*abi.Td = null,
+    parent: ?*abi.Pd = null,
     mr: *abi.Mr,
     cq: *abi.Cq,
     qp: *abi.Qp,
+    ex: ?*abi.QpEx = null,
+    max_inline: u32 = flag_bytes,
+    poisoned: bool = false,
     gid_index: u8,
     gid: [16]u8,
     mtu: u32,
@@ -104,6 +109,37 @@ const Hca = struct {
     posts: std.atomic.Value(u64) = .init(0),
     done: std.atomic.Value(u64) = .init(0),
 };
+
+const QueueSet = struct {
+    td: ?*abi.Td = null,
+    parent: ?*abi.Pd = null,
+    cq: ?*abi.Cq = null,
+    qp: ?*abi.Qp = null,
+    ex: ?*abi.QpEx = null,
+    max_inline: u32 = flag_bytes,
+};
+
+fn extVerbsEnabled() bool {
+    const raw = std.c.getenv("TF_TP_ROCE_EXT_VERBS") orelse return true;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t");
+    if (s.len == 0) return true;
+    return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+}
+
+fn requestedInlineLimit() u32 {
+    const default_limit: u32 = 924;
+    const raw = std.c.getenv("TF_TP_ROCE_INLINE") orelse return default_limit;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t");
+    if (s.len == 0) return default_limit;
+    const parsed = std.fmt.parseInt(i64, s, 10) catch return default_limit;
+    if (parsed <= 0) return 256;
+    return @intCast(@max(@as(i64, flag_bytes), @min(parsed, 65536)));
+}
+
+fn isEnomem(rc: c_int) bool {
+    const nomem: c_int = @intFromEnum(std.posix.E.NOMEM);
+    return rc == nomem or rc == -nomem;
+}
 
 /// Parses `name[:gid],name[:gid]` (TF_TP_ROCE_HCA).
 pub fn parseSpecs(text: []const u8, out: *[max_hcas]HcaSpec) !usize {
@@ -200,9 +236,12 @@ pub const VerbsWire = struct {
     /// The most stripe bytes in flight at once (posted, not completed), for tests and reports.
     peak: std.atomic.Value(u64) = .init(0),
     completed: u64 = 0,
+    wait_ns: u64 = inflight_wait_ns,
     /// Completions `quiesce` reaped, and those of them flushed (not sent: the QP was in error).
     reaped: u64 = 0,
     flushed: u64 = 0,
+    /// Optional abort flag checked during bounded ENOMEM post retries so proxy exits promptly.
+    abort_flag: ?*const std.atomic.Value(bool) = null,
 
     /// Opens the HCAs, registers `region` on each and creates the queue pairs (INIT); `record` then goes to the peer.
     pub fn open(specs: []const HcaSpec, region: []u8, layout: struct { send: usize, recv: usize, flags: usize, slot: usize }, traffic_class: u8) !VerbsWire {
@@ -237,33 +276,172 @@ pub const VerbsWire = struct {
             return error.VerbsFailed;
         };
         errdefer _ = api.ibv_dereg_mr(mr);
-        const cq = api.ibv_create_cq(ctx, send_depth, null, null, 0) orelse return error.VerbsFailed;
-        errdefer _ = api.ibv_destroy_cq(cq);
-        var init: abi.QpInitAttr = .{ .send_cq = cq, .recv_cq = cq, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 16 }, .qp_type = abi.qpt_rc };
-        const qp = api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
-        errdefer _ = api.ibv_destroy_qp(qp);
-        if (!inlineFits(init.cap)) {
-            log.warn("tp roce: {s}'s QP sends {d} B inline, the flag post needs {d}; refusing to start", .{ name, init.cap.max_inline_data, flag_bytes });
-            return error.VerbsFailed;
-        }
+        var qs = try w.openQueues(ctx, pd, name);
+        errdefer _ = w.closeQueues(ctx, &qs);
+        const cq = qs.cq.?;
+        const qp = qs.qp.?;
         var a: abi.QpAttr = .{ .qp_state = abi.qps_init, .port_num = 1, .qp_access_flags = abi.access_remote_write };
         if (api.ibv_modify_qp(qp, &a, abi.mask.state | abi.mask.pkey_index | abi.mask.port | abi.mask.access_flags) != 0) return error.VerbsFailed;
-        w.hcas[w.n_hca] = .{ .ctx = ctx, .pd = pd, .mr = mr, .cq = cq, .qp = qp, .gid_index = gi, .gid = gid.raw, .mtu = @intCast(port.active_mtu), .lid = port.lid };
+        w.hcas[w.n_hca] = .{
+            .ctx = ctx,
+            .pd = pd,
+            .td = qs.td,
+            .parent = qs.parent,
+            .mr = mr,
+            .cq = cq,
+            .qp = qp,
+            .ex = qs.ex,
+            .max_inline = qs.max_inline,
+            .gid_index = gi,
+            .gid = gid.raw,
+            .mtu = @intCast(port.active_mtu),
+            .lid = port.lid,
+        };
         w.n_hca += 1;
-        log.info("[tensorfold] tp roce: {s} GID {d} ({d}.{d}.{d}.{d}), MTU enum {d}", .{ name, gi, gid.raw[12], gid.raw[13], gid.raw[14], gid.raw[15], port.active_mtu });
+        log.info("[tensorfold] tp roce: {s} GID {d} ({d}.{d}.{d}.{d}), MTU enum {d}, {s} inline<={d}B", .{
+            name,
+            gi,
+            gid.raw[12],
+            gid.raw[13],
+            gid.raw[14],
+            gid.raw[15],
+            port.active_mtu,
+            if (qs.ex != null) "ext-verbs/TD" else "legacy-verbs",
+            qs.max_inline,
+        });
+    }
+
+    /// Destroys QP/CQ/parent-domain/thread-domain in strict reverse dependency order.
+    /// Stops immediately on any failure, leaving the failed handle and all parent objects intact.
+    fn closeQueues(w: *VerbsWire, ctx: *abi.Context, qs: *QueueSet) bool {
+        const api = w.v.api;
+        if (qs.qp) |qp| {
+            if (api.ibv_destroy_qp(qp) != 0) return false;
+            qs.qp = null;
+            qs.ex = null;
+        }
+        if (qs.cq) |cq| {
+            if (api.ibv_destroy_cq(cq) != 0) return false;
+            qs.cq = null;
+        }
+        if (qs.parent) |parent| {
+            if (api.ibv_dealloc_pd(parent) != 0) return false;
+            qs.parent = null;
+        }
+        if (qs.td) |td| {
+            if (w.v.deallocTd(ctx, td) != 0) return false;
+            qs.td = null;
+        }
+        return true;
+    }
+
+    fn tryExtendedQueues(w: *VerbsWire, ctx: *abi.Context, pd: *abi.Pd, limit: u32, qs: *QueueSet) bool {
+        var ta: abi.TdInitAttr = .{};
+        qs.td = w.v.allocTd(ctx, &ta) orelse return false;
+        var pa: abi.ParentDomainInitAttr = .{ .pd = pd, .td = qs.td };
+        qs.parent = w.v.allocParentDomain(ctx, &pa) orelse return false;
+        var ca: abi.CqInitAttrEx = .{
+            .cqe = send_depth,
+            .comp_mask = abi.cq_init_attr_mask_pd,
+            .parent_domain = qs.parent,
+        };
+        qs.cq = w.v.createCqEx(ctx, &ca) orelse return false;
+        const sizes = [_]u32{ limit, 912, 768, 512, 256, 16 };
+        var prev: u32 = 0;
+        for (sizes) |size| {
+            if (size > limit or size < flag_bytes or size == prev) continue;
+            prev = size;
+            var qa: abi.QpInitAttrEx = .{
+                .send_cq = qs.cq.?,
+                .recv_cq = qs.cq.?,
+                .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = size },
+                .qp_type = abi.qpt_rc,
+                .comp_mask = abi.qp_init_attr_pd | abi.qp_init_attr_send_ops_flags,
+                .pd = qs.parent,
+                .send_ops_flags = abi.qp_ex_with_rdma_write,
+            };
+            const qp = w.v.createQpEx(ctx, &qa) orelse continue;
+            const ex = w.v.qpToQpEx(qp) orelse {
+                qs.qp = qp;
+                return false;
+            };
+            const negotiated = @min(limit, qa.cap.max_inline_data);
+            if (negotiated < flag_bytes) {
+                qs.qp = qp;
+                return false;
+            }
+            qs.qp = qp;
+            qs.ex = ex;
+            qs.max_inline = negotiated;
+            return true;
+        }
+        return false;
+    }
+
+    fn openQueues(w: *VerbsWire, ctx: *abi.Context, pd: *abi.Pd, name: []const u8) !QueueSet {
+        const limit = requestedInlineLimit();
+        if (extVerbsEnabled()) {
+            var qs: QueueSet = .{};
+            if (w.tryExtendedQueues(ctx, pd, limit, &qs)) return qs;
+            // Fail closed on teardown errors before falling back to legacy queues.
+            if (!w.closeQueues(ctx, &qs)) {
+                log.warn("tp roce: {s} failed closing extended verbs queues before fallback", .{name});
+                return error.VerbsFailed;
+            }
+        }
+        const api = w.v.api;
+        var qs: QueueSet = .{};
+        errdefer _ = w.closeQueues(ctx, &qs);
+        qs.cq = api.ibv_create_cq(ctx, send_depth, null, null, 0) orelse return error.VerbsFailed;
+        const legacy_sizes = [_]u32{ @min(limit, 256), 16 };
+        var prev: u32 = 0;
+        for (legacy_sizes) |size| {
+            if (size < flag_bytes or size == prev) continue;
+            prev = size;
+            var init: abi.QpInitAttr = .{
+                .send_cq = qs.cq.?,
+                .recv_cq = qs.cq.?,
+                .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = size },
+                .qp_type = abi.qpt_rc,
+            };
+            if (api.ibv_create_qp(pd, &init)) |qp| {
+                if (!inlineFits(init.cap)) {
+                    qs.qp = qp;
+                    log.warn("tp roce: {s}'s QP sends {d} B inline, the flag post needs {d}; refusing to start", .{ name, init.cap.max_inline_data, flag_bytes });
+                    return error.VerbsFailed;
+                }
+                qs.qp = qp;
+                qs.max_inline = @min(limit, init.cap.max_inline_data);
+                return qs;
+            }
+        }
+        return error.VerbsFailed;
     }
 
     pub fn close(w: *VerbsWire) void {
         const api = w.v.api;
-        for (w.hcas[0..w.n_hca]) |h| {
-            _ = api.ibv_destroy_qp(h.qp);
-            _ = api.ibv_destroy_cq(h.cq);
-            _ = api.ibv_dereg_mr(h.mr);
-            _ = api.ibv_dealloc_pd(h.pd);
+        var all_clean = true;
+        for (w.hcas[0..w.n_hca], 0..) |h, idx| {
+            var qs: QueueSet = .{ .td = h.td, .parent = h.parent, .cq = h.cq, .qp = h.qp, .ex = h.ex };
+            if (!w.closeQueues(h.ctx, &qs)) {
+                log.warn("tp roce: HCA {d} queue teardown failed; retaining MR/PD/context until exit", .{idx});
+                all_clean = false;
+                continue;
+            }
+            if (api.ibv_dereg_mr(h.mr) != 0) {
+                log.warn("tp roce: HCA {d} ibv_dereg_mr failed; retaining PD/context until exit", .{idx});
+                all_clean = false;
+                continue;
+            }
+            if (api.ibv_dealloc_pd(h.pd) != 0) {
+                log.warn("tp roce: HCA {d} ibv_dealloc_pd failed; retaining context until exit", .{idx});
+                all_clean = false;
+                continue;
+            }
             _ = api.ibv_close_device(h.ctx);
         }
         w.n_hca = 0;
-        w.v.close();
+        if (all_clean) w.v.close();
     }
 
     /// The region and each HCA's keys, this side's and the peer's (a protection error is checked against them).
@@ -377,21 +555,17 @@ pub const VerbsWire = struct {
         }
     }
 
-    /// Slot `slot`'s first `padded` bytes to the peer, striped over the HCAs, each stripe's `seq` flag on the same QP.
+    /// Slot `slot`'s first `padded` bytes to the peer, striped over active HCAs (single HCA <= 4 KiB), each stripe's `seq` flag on the same QP.
     pub fn post(w: *VerbsWire, slot: u32, seq: u32, padded: u32) !void {
+        const active_hca = guard.activeHcas(w.n_hca, padded);
         var plan: [max_hcas]guard.Stripe = undefined;
-        try guard.stripes(w.regionLayout(), w.n_hca, slot, padded, &plan);
+        try guard.stripes(w.regionLayout(), active_hca, slot, padded, &plan);
         while (w.inflight() + padded > max_inflight) try w.reapWait();
         var seq_copy = seq;
-        for (w.hcas[0..w.n_hca], plan[0..w.n_hca], 0..) |*h, s, i| {
-            while (h.outstanding >= ring_len) try w.reapHca(h);
-            var flag_sge: abi.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
-            var flag_wr: abi.SendWr = .{ .wr_id = seq, .sg_list = @ptrCast(&flag_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = abi.send_signaled | abi.send_inline, .remote_addr = w.peer_region + s.flag, .rkey = w.peer_rkey[i] };
-            var data_sge: abi.Sge = .{ .addr = @intFromPtr(w.region.ptr) + s.local, .length = s.len, .lkey = h.mr.lkey };
-            var data_wr: abi.SendWr = .{ .wr_id = seq, .next = &flag_wr, .sg_list = @ptrCast(&data_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = 0, .remote_addr = w.peer_region + s.remote, .rkey = w.peer_rkey[i] };
-            var bad: ?*abi.SendWr = null;
-            const first: *abi.SendWr = if (s.len > 0) &data_wr else &flag_wr;
-            if (h.ctx.ops.post_send(h.qp, first, &bad) != 0) return error.PostFailed;
+        for (w.hcas[0..active_hca], plan[0..active_hca], 0..) |*h, s, i| {
+            // Small writes can fill one send ring well below the byte cap.
+            while (h.outstanding >= ring_len) try w.reapWait();
+            try w.postStripe(h, i, s, seq, &seq_copy);
             h.ring[(h.head + h.outstanding) % ring_len] = s.len;
             h.outstanding += 1;
             h.inflight += s.len;
@@ -399,6 +573,97 @@ pub const VerbsWire = struct {
         }
         if (w.inflight() > w.peak.load(.monotonic)) w.peak.store(w.inflight(), .monotonic);
         w.posted += 1;
+    }
+
+    fn aborted(w: *const VerbsWire) bool {
+        return if (w.abort_flag) |f| f.load(.acquire) else false;
+    }
+
+    fn postStripe(w: *VerbsWire, h: *Hca, i: usize, s: guard.Stripe, seq: u32, seq_copy: *u32) !void {
+        if (h.poisoned or w.aborted()) return error.PostFailed;
+        const use_inline = s.len > 0 and s.len <= h.max_inline;
+        const t0 = sock.nowNs();
+        if (h.ex) |ex| {
+            while (true) {
+                if (w.aborted()) return error.PostFailed;
+                ex.wr_start(ex);
+                if (s.len > 0) {
+                    ex.wr_id = seq;
+                    ex.wr_flags = if (use_inline) abi.send_inline else 0;
+                    ex.wr_rdma_write(ex, w.peer_rkey[i], w.peer_region + s.remote);
+                    if (use_inline) {
+                        ex.wr_set_inline_data(ex, @ptrCast(w.region.ptr + s.local), s.len);
+                    } else {
+                        ex.wr_set_sge(ex, h.mr.lkey, @intFromPtr(w.region.ptr) + s.local, s.len);
+                    }
+                }
+                ex.wr_id = seq;
+                ex.wr_flags = abi.send_signaled | abi.send_inline;
+                ex.wr_rdma_write(ex, w.peer_rkey[i], w.peer_region + s.flag);
+                ex.wr_set_inline_data(ex, @ptrCast(seq_copy), flag_bytes);
+                const rc = ex.wr_complete(ex);
+                if (rc == 0) return;
+                if (!isEnomem(rc) or w.aborted() or sock.nowNs() - t0 >= w.wait_ns) {
+                    h.poisoned = true;
+                    return error.PostFailed;
+                }
+                try w.reap();
+                std.atomic.spinLoopHint();
+            }
+        }
+        var flag_sge: abi.Sge = .{ .addr = @intFromPtr(seq_copy), .length = flag_bytes, .lkey = 0 };
+        var flag_wr: abi.SendWr = .{ .wr_id = seq, .sg_list = @ptrCast(&flag_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = abi.send_signaled | abi.send_inline, .remote_addr = w.peer_region + s.flag, .rkey = w.peer_rkey[i] };
+        var data_sge: abi.Sge = .{ .addr = @intFromPtr(w.region.ptr) + s.local, .length = s.len, .lkey = if (use_inline) 0 else h.mr.lkey };
+        var data_wr: abi.SendWr = .{ .wr_id = seq, .next = &flag_wr, .sg_list = @ptrCast(&data_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = if (use_inline) abi.send_inline else 0, .remote_addr = w.peer_region + s.remote, .rkey = w.peer_rkey[i] };
+        var next_wr: *abi.SendWr = if (s.len > 0) &data_wr else &flag_wr;
+        var prefix_accepted = false;
+        while (true) {
+            if (w.aborted()) {
+                h.poisoned = true;
+                if (prefix_accepted) {
+                    h.ring[(h.head + h.outstanding) % ring_len] = s.len;
+                    h.outstanding += 1;
+                    h.inflight += s.len;
+                    _ = h.posts.fetchAdd(1, .release);
+                }
+                return error.PostFailed;
+            }
+            var bad: ?*abi.SendWr = null;
+            const rc = h.ctx.ops.post_send(h.qp, next_wr, &bad);
+            if (rc == 0) return;
+            // Validate bad_wr explicitly: if the unsignaled data WR was accepted, resume only from flag_wr.
+            const b = bad orelse {
+                h.poisoned = true;
+                return error.PostFailed;
+            };
+            if (b != &data_wr and b != &flag_wr) {
+                h.poisoned = true;
+                return error.PostFailed;
+            }
+            if (s.len > 0 and next_wr == &data_wr and b == &flag_wr) prefix_accepted = true;
+            next_wr = b;
+            if (!isEnomem(rc) or w.aborted() or sock.nowNs() - t0 >= w.wait_ns) {
+                h.poisoned = true;
+                if (prefix_accepted) {
+                    h.ring[(h.head + h.outstanding) % ring_len] = s.len;
+                    h.outstanding += 1;
+                    h.inflight += s.len;
+                    _ = h.posts.fetchAdd(1, .release);
+                }
+                return error.PostFailed;
+            }
+            w.reap() catch |err| {
+                h.poisoned = true;
+                if (prefix_accepted) {
+                    h.ring[(h.head + h.outstanding) % ring_len] = s.len;
+                    h.outstanding += 1;
+                    h.inflight += s.len;
+                    _ = h.posts.fetchAdd(1, .release);
+                }
+                return err;
+            };
+            std.atomic.spinLoopHint();
+        }
     }
 
     /// This rank's layout; the MR covers `region` exactly and the peer's record matched it at connect.
@@ -440,7 +705,7 @@ pub const VerbsWire = struct {
         const t0 = sock.nowNs();
         while (w.completed == before) {
             try w.reap();
-            if (w.completed == before and sock.nowNs() - t0 > inflight_wait_ns) return error.Completion;
+            if (w.completed == before and sock.nowNs() - t0 >= w.wait_ns) return error.Completion;
             std.atomic.spinLoopHint();
         }
     }
@@ -479,4 +744,13 @@ test "HCA lists parse and subnets pair the functions" {
     b.slot_bytes = 0;
     b.region_len = 4096;
     try std.testing.expectError(error.BadRecord, VerbsWire.pairing(a, b));
+}
+
+test "extended verbs helpers: ENOMEM detection handles positive and negative errno" {
+    const nomem: c_int = @intFromEnum(std.posix.E.NOMEM);
+    try std.testing.expect(isEnomem(nomem));
+    try std.testing.expect(isEnomem(-nomem));
+    try std.testing.expect(!isEnomem(0));
+    try std.testing.expect(!isEnomem(@intFromEnum(std.posix.E.INVAL)));
+    try std.testing.expect(requestedInlineLimit() >= flag_bytes);
 }

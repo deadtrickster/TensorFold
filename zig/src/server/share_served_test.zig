@@ -68,3 +68,21 @@ test "share served: a share store's host offers a prompt cache, so chats render 
     try t.expect(starts.len >= 3); // the user's, the reply's and the next user's
     try t.expect(std.sort.isSorted(u32, starts, {}, std.sort.asc(u32)) and starts[0] > 0);
 }
+
+test "cache_salt served: a family that keys its own store by salt (no host cache, no share store) keeps its yes, and a salted chat is taken" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var cfg = try lanes.Config.init(t.allocator, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(t.allocator);
+    var target: lanes.fake.Fake = .{ .gpa = t.allocator };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(t.allocator, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = api.LaneHost.init(t.allocator, t.io, &core, .{ .lanes = 1, .context_window = 4096, .prompt_cache = true, .cache_salt = true });
+    try host.start();
+    defer host.stop();
+    try t.expect(host.engine().info().cache_salt); // DeepSeek V4.1 with TF_DSV41_CACHE_SALT=1
+    _ = try render(alloc, host.engine(), true);
+}

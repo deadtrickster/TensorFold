@@ -54,6 +54,8 @@ pub fn body(e: *E, L: u32, n: i64, x: Arg, comptime bias: []const u8, out: Arg) 
             .{ .i = 0 },                                   .{ .b = false },                       .{ .list = &.{} },
             .{ .f = route_eps },
         });
+        if (comptime std.mem.eql(u8, bias, "bias"))
+            try @import("cuda_non_bos_guard.zig").route(e, L, if (e.o.image_rows != 0) "w.guard.text_pos" else "w.pos64", c0);
     }
     // the FFN input's round trip, read by the routed and the shared experts
     const xq = try rd.actq(e, "moe", 0, x, n, D);

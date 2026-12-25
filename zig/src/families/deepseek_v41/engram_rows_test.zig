@@ -266,6 +266,108 @@ test "engram rows: a prompt segment ahead on two tables survives the segment's l
     }
 }
 
+test "engram rows: a group's batches, one a member and table, are all served in the group's order of reading" {
+    // TF_DSV41_PF_GROUP: layer 1 of every member, then layer 14 of every member, from batches past the row cache's size
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var lut_sha: [32]u8 = undefined;
+    var fx = try parseFx(arena.allocator(), &lut_sha);
+    const cap: u32 = 4096;
+    const most = 8; // block_prefill_group.max_members
+    const n: usize = cap / 4 + 50; // more than the row cache keeps of a batch
+    fx.rows = most * n;
+    fx.total = @max(fx.total, fx.lo + fx.rows); // the shard is written here, by this header
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeShardAs(a, io, tmp.dir, fx, 1);
+    try writeShardAs(a, io, tmp.dir, fx, 14);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const ids = try a.alloc(i64, most * n);
+    defer a.free(ids);
+    for (ids, 0..) |*x, i| x.* = @intCast(fx.lo + i);
+    const out = try a.alloc(u16, n * 256);
+    defer a.free(out);
+    for (modes) |mode| for ([_][2]u8{ .{ 4, 1 }, .{ 4, 4 }, .{ 8, 1 }, .{ 8, 8 } }) |setting| {
+        const members, const patience = setting;
+        const r = try er.Rows.open(a, root, 0, 2, &.{ 1, 14 }, cap);
+        defer r.close();
+        if (mode != .uring) if (r.ring) |*g| {
+            g.deinit();
+            r.ring = null;
+        };
+        if (mode == .pool and r.pool == null) try r.startPool(8);
+        if (mode == .sync) r.stopPool();
+        r.patience = patience;
+        for (0..members) |m| for (0..2) |li| try r.issue(li, ids[m * n ..][0..n]);
+        const reads = r.stats.reads;
+        for (0..2) |li| for (0..members) |m| {
+            const mine = ids[m * n ..][0..n];
+            try r.rows(li, mine, 256, out);
+            for (mine, 0..) |x, i| for (0..256) |j| {
+                const row: u64 = @intCast(x);
+                try testing.expectEqual(r.lut[@as(usize, recordByte(row, 256 + j / 32)) << 8 | recordByte(row, j)], out[i * 256 + j]);
+            };
+        };
+        // with the patience of a segment alone the later members' batches are thrown away and read a second time
+        if (mode != .sync) try testing.expectEqual(patience == 1, r.stats.misses > 0 or r.stats.reads > reads);
+    };
+}
+
+test "engram rows: a piece asked for behind the running one waits through a writer's rounds, then serves the next piece" {
+    // TF_DSV41_PREFETCH_LATE: k reads both tables, k + 1 is asked for, a writer's rounds read theirs, k + 1 reads: nothing twice
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var lut_sha: [32]u8 = undefined;
+    const fx = try parseFx(arena.allocator(), &lut_sha);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeShardAs(a, io, tmp.dir, fx, 1);
+    try writeShardAs(a, io, tmp.dir, fx, 14);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const k: usize = 4096 / 4; // the largest batch the row cache keeps
+    try testing.expect(fx.rows > 2 * k + 40);
+    const now = try a.alloc(i64, k);
+    defer a.free(now);
+    const next = try a.alloc(i64, k);
+    defer a.free(next);
+    for (now, next, 0..) |*x, *y, i| {
+        x.* = @intCast(fx.lo + i);
+        y.* = @intCast(fx.lo + k + i);
+    }
+    const out = try a.alloc(u16, k * 256);
+    defer a.free(out);
+    for (modes) |mode| {
+        const r = try er.Rows.open(a, root, 0, 2, &.{ 1, 14 }, 4096);
+        defer r.close();
+        if (mode != .uring) if (r.ring) |*g| {
+            g.deinit();
+            r.ring = null;
+        };
+        if (mode == .pool and r.pool == null) try r.startPool(8);
+        if (mode == .sync) r.stopPool();
+        for (0..2) |li| try r.rows(li, now, 256, out);
+        for (0..2) |li| try r.issue(li, next);
+        for (0..20) |round| for (0..2) |li| try r.rows(li, &.{@intCast(fx.lo + 2 * k + round)}, 256, out[0..256]);
+        const misses = r.stats.misses;
+        const reads = r.stats.reads;
+        for (0..2) |li| {
+            try r.rows(li, next, 256, out);
+            for (next, 0..) |x, i| for (0..256) |j| {
+                const row: u64 = @intCast(x);
+                try testing.expectEqual(r.lut[@as(usize, recordByte(row, 256 + j / 32)) << 8 | recordByte(row, j)], out[i * 256 + j]);
+            };
+        }
+        try testing.expectEqual(misses, r.stats.misses);
+        try testing.expectEqual(reads, r.stats.reads);
+    }
+}
+
 test "engram rows: the reader threads with many batches in flight (issued, missed, waited for out of order)" {
     const a = testing.allocator;
     const io = testing.io;
@@ -331,11 +433,7 @@ test "engram lookback: the tail, then the kept rows of the window in flight" {
 
 /// Slots of the record map that hold neither a key nor a tombstone: a lookup that misses probes until it finds one.
 fn freeSlots(r: *const er.Rows) usize {
-    const m = &r.tables[0].map;
-    const meta = m.metadata orelse return 0;
-    var n: usize = 0;
-    for (meta[0..m.capacity()]) |x| n += @intFromBool(x.isFree());
-    return n;
+    return r.tables[0].map.freeCount();
 }
 
 test "engram rows: a long run of bulk reads and evictions leaves the record map free slots (no probe of the whole map)" {

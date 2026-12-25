@@ -7,28 +7,28 @@ const check = @import("../check.zig");
 const aot = cuda.aot;
 const Gpu = check.Gpu;
 
-const H = 32;
-const D = 128;
+pub const H = 32;
+pub const D = 128;
 const BP = 64;
-const RATIO = 2;
-const SPLIT = 16384;
-const K = 512;
-const CAP = 1024;
-const PSH = 7;
+pub const RATIO = 2;
+pub const SPLIT = 16384;
+pub const K = 512;
+pub const CAP = 1024;
+pub const PSH = 7;
 const KEY_NONE: i64 = std.math.minInt(i64);
 
 const starts = [_]i64{ 32768, 131072 - 2048 };
 const row_counts = [_]i64{ 2048, 2047, 300 };
 
-const Rng = struct {
+pub const Rng = struct {
     s: u64,
-    fn next(r: *Rng) u64 {
+    pub fn next(r: *Rng) u64 {
         r.s ^= r.s << 13;
         r.s ^= r.s >> 7;
         r.s ^= r.s << 17;
         return r.s;
     }
-    fn unit(r: *Rng) f32 {
+    pub fn unit(r: *Rng) f32 {
         return @as(f32, @floatFromInt(r.next() >> 40)) / @as(f32, 1 << 24);
     }
 };
@@ -41,7 +41,7 @@ fn twinName(rb: u32) []const u8 {
     };
 }
 
-fn median(xs: []f32) f32 {
+pub fn median(xs: []f32) f32 {
     std.mem.sort(f32, xs, {}, std.sort.asc(f32));
     return xs[xs.len / 2];
 }
@@ -58,7 +58,7 @@ fn common(c: *std.ArrayList(aot.Const), a: std.mem.Allocator) !void {
     });
 }
 
-const Case = struct {
+pub const Case = struct {
     set: *const aot.Set,
     stream: cuda.Stream,
     qi: u64,
@@ -71,7 +71,7 @@ const Case = struct {
     ns: i64,
 
     /// `_stream` (rb 0), `_stream_pf` (rb 1) or `_stream_rbN` into `buf`.
-    fn launch(c: *const Case, a: std.mem.Allocator, rb: u32, buf: u64) !void {
+    pub fn launch(c: *const Case, a: std.mem.Allocator, rb: u32, buf: u64) !void {
         var args: std.ArrayList(aot.Arg) = .empty;
         var consts: std.ArrayList(aot.Const) = .empty;
         try args.appendSlice(a, &.{

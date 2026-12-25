@@ -105,12 +105,15 @@ pub const Tokenizer = struct {
     normalized_masked: Trie = .{},
     specials: std.StringHashMapUnmanaged(void) = .empty,
     memo: ?*Memo = null, // long segments' ids kept between encodes (null: each encode tokenizes everything)
+    /// TF_DSV41_TOKEN_CACHE: ids of the text between a gap's normalized added tokens (null: those gaps encode whole each time)
+    between: ?*Memo = null,
     fast: ?fast_bpe.FastPath = null,
 
     pub fn deinit(t: *Tokenizer) void {
         t.vocab.deinit();
         t.id_to_token.deinit();
         if (t.memo) |m| m.destroy();
+        if (t.between) |m| m.destroy();
         if (t.arena) |arena| {
             arena.deinit();
             t.allocator.destroy(arena);
@@ -130,6 +133,12 @@ pub const Tokenizer = struct {
             const cap = m.cap;
             m.destroy();
             t.memo = Memo.create(gpa, cap) catch null; // without a memo every encode tokenizes, which is only slower
+        }
+        if (t.between) |m| {
+            const gpa = m.gpa;
+            const cap = m.cap;
+            m.destroy();
+            t.between = Memo.create(gpa, cap) catch null;
         }
     }
 
@@ -294,6 +303,13 @@ pub const Tokenizer = struct {
                 continue;
             }
             if (seg.end == seg.start) continue;
+            // the ids of a segment with no added token in it follow from its text and `first` alone, whatever the mask
+            const kept: ?*Memo = if (seg.end - seg.start >= @import("memo.zig").min_bytes) t.between else null;
+            const at = ids.items.len;
+            if (kept) |m| if (try m.append(normalized[seg.start..seg.end], seg.start < zero, ctx.a, ids)) {
+                if (spans.len > 0) try t.refuseAdded(ids.items[at..]);
+                continue;
+            };
             var pieces: std.ArrayList(steps.Piece) = .empty;
             try pieces.append(ctx.a, .{ .text = normalized[seg.start..seg.end], .first = seg.start < zero });
             if (t.pre_tokenizer) |*p| try p.apply(ctx, &pieces);
@@ -302,6 +318,7 @@ pub const Tokenizer = struct {
                 try t.model.tokenize(ctx, &t.vocab, piece.text, ids);
                 if (spans.len > 0) try t.refuseAdded(ids.items[from..]);
             }
+            if (kept) |m| m.put(normalized[seg.start..seg.end], seg.start < zero, ids.items[at..]);
         }
     }
 

@@ -17,6 +17,9 @@ pub var fail_alloc = false;
 pub var fail_copy = false;
 pub var fail_sync = false;
 pub var fail_record = false;
+/// fills on the default stream, which no engine stream waits for (cuda/stream.zig), and the stream of the last other one
+pub var default_fills: usize = 0;
+pub var filled_on: abi.Stream = null;
 pub var live: [1024]bool = @splat(false);
 pub var memory: [1024][1024]u8 = @splat(@splat(0));
 pub var pinned: ?[]align(16) u8 = null;
@@ -43,6 +46,8 @@ pub fn init() cuda.Driver {
     fail_copy = false;
     fail_sync = false;
     fail_record = false;
+    default_fills = 0;
+    filled_on = null;
     @memset(&live, false);
     var d: cuda.Driver = undefined;
     d.api.cuCtxGetDevice = contextDevice;
@@ -52,6 +57,7 @@ pub fn init() cuda.Driver {
     d.api.cuModuleGetFunction = moduleFunction;
     d.api.cuMemAlloc_v2 = alloc;
     d.api.cuMemsetD8_v2 = memset8;
+    d.api.cuMemsetD8Async = memset8On;
     d.api.cuMemFree_v2 = free;
     d.api.cuMemcpyHtoD_v2 = copy;
     d.api.cuMemcpyDtoH_v2 = download;
@@ -158,6 +164,13 @@ fn moduleFunction(out: *abi.Function, _: abi.Module, _: [*:0]const u8) callconv(
 }
 
 fn memset8(_: abi.DevicePtr, _: u8, _: usize) callconv(.c) abi.Result {
+    default_fills += 1;
+    pending = true;
+    return 0;
+}
+
+fn memset8On(_: abi.DevicePtr, _: u8, _: usize, stream: abi.Stream) callconv(.c) abi.Result {
+    filled_on = stream;
     pending = true;
     return 0;
 }

@@ -8,12 +8,13 @@
 #include <algorithm>
 
 #include "../exl3_decode.cuh"
+#include "common/cp_async.cuh"
 
 using namespace tf_exl3;
 
 namespace tf_exl3_linear {
 
-enum DType : int { F16 = 0, BF16 = 1, F32 = 2 };
+enum DType : int { F16 = 0, BF16 = 1, F32 = 2, F32_KIT = 3 };
 
 __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float (&v)[4]) {
     if (dtype == F32) {
@@ -35,6 +36,12 @@ __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float 
 __device__ __forceinline__ void store4(void* p, int dtype, size_t i, const float (&v)[4]) {
     if (dtype == F32) {
         *reinterpret_cast<float4*>(static_cast<float*>(p) + i) = make_float4(v[0], v[1], v[2], v[3]);
+    } else if (dtype == F32_KIT) {
+        *reinterpret_cast<float4*>(static_cast<float*>(p) + i) = make_float4(
+            __bfloat162float(__float2bfloat16_rn(v[0])),
+            __bfloat162float(__float2bfloat16_rn(v[1])),
+            __bfloat162float(__float2bfloat16_rn(v[2])),
+            __bfloat162float(__float2bfloat16_rn(v[3])));
     } else if (dtype == BF16) {
         __nv_bfloat162 a = __floats2bfloat162_rn(v[0], v[1]), b = __floats2bfloat162_rn(v[2], v[3]);
         uint2 u;
@@ -76,14 +83,14 @@ __device__ __forceinline__ void load_step(const uint32_t* step, int lane, uint32
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
     if constexpr (step_shuffled<K2>()) {
 #pragma unroll
-        for (int c = 0; c < step_regs<K2>(); ++c) raw[c] = __ldg(step + c * 32 + lane);
+        for (int c = 0; c < step_regs<K2>(); ++c) raw[c] = tf_common::ld_nc_evict_first32(step + c * 32 + lane);
     } else {
         int word, offset;
         lane_start<K2>(lane, word, offset);
 #pragma unroll
         for (int j = 0; j < 8; ++j)
 #pragma unroll
-            for (int q = 0; q < LW; ++q) raw[j * LW + q] = __ldg(step + j * TW + (word + q) % TW);
+            for (int q = 0; q < LW; ++q) raw[j * LW + q] = tf_common::ld_nc_evict_first32(step + j * TW + (word + q) % TW);
     }
 }
 

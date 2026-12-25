@@ -17,6 +17,8 @@ pub const Settings = struct {
     rows: u32 = 128,
     timeout_ns: i64 = 30 * std.time.ns_per_s,
     wait_ns: u64 = 300 * std.time.ns_per_s,
+    /// TF_DSV41_ENGRAM_SPIN_US: after a warm job the worker watches for the next one this long before it sleeps (0: sleeps)
+    spin_ns: u64 = 0,
 };
 
 pub fn settings() !Settings {
@@ -25,6 +27,9 @@ pub fn settings() !Settings {
     s.rows = try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_GATE_ROWS", s.rows);
     s.timeout_ns = @intFromFloat(1e9 * try @import("sys").environment.read(f64, "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", 30));
     s.wait_ns = @intFromFloat(1e9 * try @import("sys").environment.read(f64, "TF_DSV41_ENGRAM_WAIT_S", 300));
+    s.spin_ns = @as(u64, try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_SPIN_US", 0)) * std.time.ns_per_us;
+    // without cores of its own the worker would watch on the launch thread's core
+    if (s.spin_ns > 0 and try @import("engram_cpu.zig").mode() == .off) return error.InvalidEnvironment;
     return s;
 }
 
@@ -92,6 +97,9 @@ pub const Gate = struct {
     done: std.c.pthread_cond_t = .{},
     jobs: std.ArrayList(*Job) = .empty,
     stop: bool = false,
+    /// rung by every push and by close: what a watching worker reads without the lock
+    bell: std.atomic.Value(u32) = .init(0),
+    spin_ns: u64 = 0,
     thread: ?std.Thread = null,
     seq: u64 = 0,
     /// the round the control word names (owned until the next arm)
@@ -121,10 +129,12 @@ pub const Gate = struct {
         const g = try a.create(Gate);
         errdefer a.destroy(g);
         const cols = host.headShard(rank, world)[1] * dim;
-        g.* = .{ .a = a, .host = host, .src = src, .layers = try a.dupe(u32, layers), .rank = rank, .world = world, .dim = dim, .cols = cols, .rows = s.rows, .timeout_ns = s.timeout_ns, .wait_ns = s.wait_ns, .mem = mem };
+        g.* = .{ .a = a, .host = host, .src = src, .layers = try a.dupe(u32, layers), .rank = rank, .world = world, .dim = dim, .cols = cols, .rows = s.rows, .timeout_ns = s.timeout_ns, .wait_ns = s.wait_ns, .spin_ns = s.spin_ns, .mem = mem };
         g.stats.prof = try @import("sys").environment.read(bool, "TF_DSV41_WIN_PROF", false);
         if (mem.ctl.len < ctl_n or mem.staging.len < 2 * layers.len * s.rows * cols) return error.BadEngramGate;
         @memset(mem.ctl, 0);
+        const cores = try @import("engram_cpu.zig").Guard.enter(.fast);
+        defer cores.leave();
         g.thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, loop, .{g});
         return g;
     }
@@ -165,6 +175,7 @@ pub const Gate = struct {
     pub fn close(g: *Gate) void {
         _ = std.c.pthread_mutex_lock(&g.mu);
         g.stop = true;
+        _ = g.bell.fetchAdd(1, .release);
         _ = std.c.pthread_cond_broadcast(&g.work);
         _ = std.c.pthread_mutex_unlock(&g.mu);
         if (g.thread) |t| t.join();
@@ -229,11 +240,24 @@ pub const Gate = struct {
     fn push(g: *Gate, j: *Job) void {
         _ = std.c.pthread_mutex_lock(&g.mu);
         defer _ = std.c.pthread_mutex_unlock(&g.mu);
+        // Supersede older queued speculative warm jobs so stale read-ahead never piles up ahead of demand.
+        if (j.seq == 0) {
+            var i: usize = 0;
+            while (i < g.jobs.items.len) {
+                if (g.jobs.items[i].seq == 0) {
+                    const old = g.jobs.orderedRemove(i);
+                    old.free(g.a);
+                } else {
+                    i += 1;
+                }
+            }
+        }
         g.jobs.append(g.a, j) catch {
             j.failed = error.OutOfMemory;
             j.finished = true;
             return;
         };
+        _ = g.bell.fetchAdd(1, .release);
         _ = std.c.pthread_cond_broadcast(&g.work);
     }
 
@@ -246,6 +270,7 @@ pub const Gate = struct {
 
     /// Arms a window over `items`: syncs the earlier rounds' stream, queues the round job, sets the control word.
     pub fn arm(g: *Gate, items: []const Item, fill: u32) !void {
+        if (g.src.vtable.keepalive) |ka| ka(g.src.ptr, nowNs());
         var t = if (g.stats.prof) nowNs() else 0;
         if (g.armed) |prev| {
             if (g.sync) |s| {
@@ -322,6 +347,16 @@ pub const Gate = struct {
 
     // -- the worker ------------------------------------------------------------------------------------------------
 
+    /// Watches the bell for up to `spin_ns`: a sleeping core can take 433 us to wake (a Spark's deepest idle state), and
+    /// between a warm job and the window it was for there is less time than that to lose.
+    fn watch(g: *Gate, seen: u32) void {
+        const end = nowNs() + g.spin_ns;
+        while (g.bell.load(.acquire) == seen) {
+            for (0..64) |_| std.atomic.spinLoopHint();
+            if (nowNs() >= end) return;
+        }
+    }
+
     fn loop(g: *Gate) void {
         while (true) {
             _ = std.c.pthread_mutex_lock(&g.mu);
@@ -330,7 +365,17 @@ pub const Gate = struct {
                 _ = std.c.pthread_mutex_unlock(&g.mu);
                 return;
             }
-            const j = g.jobs.orderedRemove(0);
+            // Demand-first selection: oldest demand job (seq > 0) always runs ahead of speculative warm jobs.
+            var pick: usize = 0;
+            for (g.jobs.items, 0..) |q, qi| {
+                if (q.seq != 0) {
+                    pick = qi;
+                    break;
+                }
+            }
+            const j = g.jobs.orderedRemove(pick);
+            const seen = g.bell.load(.monotonic); // under the lock: every push up to here is in the queue
+            const alone = g.jobs.items.len == 0 and !g.stop; // a close that rang before `seen` rings no more
             _ = std.c.pthread_mutex_unlock(&g.mu);
             g.run(j) catch |e| {
                 j.failed = e;
@@ -344,6 +389,7 @@ pub const Gate = struct {
             _ = std.c.pthread_cond_broadcast(&g.done);
             _ = std.c.pthread_mutex_unlock(&g.mu);
             if (warm_job) j.free(g.a); // nobody waits on a warm job
+            if (warm_job and alone and g.spin_ns > 0) g.watch(seen);
         }
     }
 
@@ -351,33 +397,102 @@ pub const Gate = struct {
         _ = std.c.pthread_mutex_lock(&g.lock);
         defer _ = std.c.pthread_mutex_unlock(&g.lock);
         var at: [2]usize = .{ 0, 0 };
-        if (j.seq == 0) {
-            for (0..j.items()) |i| {
-                const it = j.item(i, &at);
-                g.host.prefetch(g.a, g.src, it.ids, it.tail, g.rank, g.world);
+        const n_heads: usize = g.host.headShard(g.rank, g.world)[1];
+        const L_all = g.host.layer_ids.len;
+        const C_all = g.host.cols();
+        const total_idx = @as(usize, j.n) * n_heads;
+        if (total_idx == 0) return;
+        const all_layer_idx = try g.a.alloc(i64, L_all * total_idx);
+        defer g.a.free(all_layer_idx);
+        var row_off: usize = 0;
+        for (0..j.items()) |i| {
+            const it = j.item(i, &at);
+            if (it.ids.len == 0) continue;
+            const hashes = try g.a.alloc(i64, it.ids.len * L_all * C_all);
+            defer g.a.free(hashes);
+            var outs: [eh.max_layers][]i64 = undefined;
+            for (0..L_all) |li| {
+                outs[li] = all_layer_idx[li * total_idx + row_off * n_heads ..][0 .. it.ids.len * n_heads];
             }
-            return;
+            try g.host.shardIndexAll(it.ids, it.tail, g.rank, g.world, hashes, outs[0..L_all]);
+            row_off += it.ids.len;
         }
-        // Issue and publish one Engram layer at a time so later layers never contend with layer 0's NVMe queue.
-        for (g.layers, 0..) |L, k| {
-            if (j.items() > 1) {
+        if (j.seq == 0) {
+            // Split warm into early (anchor + first 2 drafts, verified >90% of rounds) and tail (remaining drafts)
+            // so demand never head-of-line blocks on an entire coalesced batch containing discarded tail extents.
+            // Issue early L1 + L14 first, then tail L1 + L14 as separate async batches.
+            var early_buf = try g.a.alloc(i64, total_idx);
+            defer g.a.free(early_buf);
+            var tail_buf = try g.a.alloc(i64, total_idx);
+            defer g.a.free(tail_buf);
+            const early_cap: usize = 3; // anchor + first 2 drafts
+            for (g.layers) |L| {
+                const li = std.mem.indexOfScalar(u32, g.host.layer_ids, L) orelse continue;
+                const layer_all = all_layer_idx[li * total_idx ..][0..total_idx];
+                var en: usize = 0;
+                var ro: usize = 0;
                 at = .{ 0, 0 };
                 for (0..j.items()) |i| {
                     const it = j.item(i, &at);
-                    g.host.prefetchLayer(g.a, g.src, it.ids, it.tail, L, g.rank, g.world);
+                    if (it.ids.len == 0) continue;
+                    const take = @min(it.ids.len, early_cap) * n_heads;
+                    @memcpy(early_buf[en .. en + take], layer_all[ro * n_heads .. ro * n_heads + take]);
+                    en += take;
+                    ro += it.ids.len;
+                }
+                if (en > 0) {
+                    g.src.vtable.issue(g.src.ptr, li, early_buf[0..en]) catch |e| if (!quiet) log.warn("engram: warm early layer {d} failed ({t})", .{ L, e });
                 }
             }
+            for (g.layers) |L| {
+                const li = std.mem.indexOfScalar(u32, g.host.layer_ids, L) orelse continue;
+                const layer_all = all_layer_idx[li * total_idx ..][0..total_idx];
+                var tn: usize = 0;
+                var ro: usize = 0;
+                at = .{ 0, 0 };
+                for (0..j.items()) |i| {
+                    const it = j.item(i, &at);
+                    if (it.ids.len == 0) continue;
+                    if (it.ids.len > early_cap) {
+                        const skip = early_cap * n_heads;
+                        const take = (it.ids.len - early_cap) * n_heads;
+                        @memcpy(tail_buf[tn .. tn + take], layer_all[ro * n_heads + skip .. ro * n_heads + skip + take]);
+                        tn += take;
+                    }
+                    ro += it.ids.len;
+                }
+                if (tn > 0) {
+                    g.src.vtable.issue(g.src.ptr, li, tail_buf[0..tn]) catch |e| if (!quiet) log.warn("engram: warm tail layer {d} failed ({t})", .{ L, e });
+                }
+            }
+            if (g.src.vtable.keepalive) |ka| ka(g.src.ptr, nowNs());
+            return;
+        }
+        // Demand round: ONE combined urgent rows() call per Engram layer in forward order, then publish immediately.
+        for (g.layers, 0..) |L, k| {
+            const t0_ns = @import("phases.zig").nowNs();
             const out = g.stagingOf(j.seq, k);
-            var row: usize = 0;
-            at = .{ 0, 0 };
-            for (0..j.items()) |i| {
-                const it = j.item(i, &at);
-                try g.host.windowRows(g.a, g.src, it.ids, it.tail, L, g.rank, g.world, g.dim, out[row * g.cols ..][0 .. it.ids.len * g.cols]);
-                row += it.ids.len;
+            if (std.mem.indexOfScalar(u32, g.host.layer_ids, L)) |li| {
+                try g.src.vtable.rows(g.src.ptr, li, all_layer_idx[li * total_idx ..][0..total_idx], g.dim, out[0 .. @as(usize, j.n) * g.cols]);
+            } else {
+                var row: usize = 0;
+                at = .{ 0, 0 };
+                for (0..j.items()) |i| {
+                    const it = j.item(i, &at);
+                    try g.host.windowRows(g.a, g.src, it.ids, it.tail, L, g.rank, g.world, g.dim, out[row * g.cols ..][0 .. it.ids.len * g.cols]);
+                    row += it.ids.len;
+                }
             }
             for (j.n..j.fill) |t| @memcpy(out[t * g.cols ..][0..g.cols], out[(j.n - 1) * g.cols ..][0..g.cols]);
             g.publish(j, k);
+            const dt_ns = @import("phases.zig").nowNs() - t0_ns;
+            if (!quiet and dt_ns > 5 * std.time.ns_per_ms) {
+                log.info("engram gate slow: r{d} seq={d} L{d} {d:.2} ms (rows={d}, streams={d})", .{
+                    g.rank, j.seq, L, @as(f64, @floatFromInt(dt_ns)) / 1e6, j.n, j.items(),
+                });
+            }
         }
+        if (g.src.vtable.keepalive) |ka| ka(g.src.ptr, nowNs());
     }
 
     fn publish(g: *Gate, j: *const Job, k: usize) void {
@@ -449,11 +564,71 @@ fn fixtureHost(a: std.mem.Allocator, ids_buf: []u32) !struct { h: eh.Host, bytes
     const head = 24 + 4 * L + 8 * L * M;
     const bytes = try a.alignedAlloc(u8, .@"4", head + 4 * @as(usize, V));
     @memcpy(bytes[0..head], fx[0..head]);
-    @memset(bytes[head..], 0); // every token maps to 0: the hashes still differ by position and layer
+    // Non-constant token map so cross-stream n-gram contamination is immediately caught by equality tests.
+    for (0..V) |tid| {
+        const mapped: u32 = @intCast((tid * 131 + 17) % 99091);
+        std.mem.writeInt(u32, bytes[head + 4 * tid ..][0..4], mapped, .little);
+    }
     return .{ .h = try eh.Host.loadLegacyFixture(bytes, 8, 2, 16_000_000, ids_buf), .bytes = bytes };
 }
 
 test "engram gate: the worker stages the old path's rows (row mode padding included), publishes in order, and a failed read still raises every flag" {
+    try gateRounds(0);
+}
+
+test "engram gate: the same rounds with a worker that watches for its next job" {
+    try gateRounds(5 * std.time.ns_per_ms);
+}
+
+test "engram gate: a watching worker takes the next job, and a close, at once" {
+    const a = std.heap.c_allocator;
+    var ids_buf: [eh.max_layers]u32 = undefined;
+    const fh = try fixtureHost(a, &ids_buf);
+    defer a.free(fh.bytes);
+    const h = &fh.h;
+    var fake: FakeRows = .{};
+    // a watch far longer than the test may take: only the bell ends it
+    const s: Settings = .{ .on = true, .rows = 4, .spin_ns = 60 * std.time.ns_per_s };
+    const cols = h.headShard(0, 2)[1] * 32;
+    const ctl = try a.alloc(i64, ctl_n);
+    defer a.free(ctl);
+    const staging = try a.alloc(u16, 2 * h.layer_ids.len * s.rows * cols);
+    defer a.free(staging);
+    const items = [_]Item{.{ .ids = &.{ 5, 9 }, .tail = &.{ 1, 2 } }};
+    const t0 = Gate.nowNs();
+    const g = try Gate.init(a, h, fake.source(), h.layer_ids, 0, 2, 32, s, .{ .ctl = ctl, .staging = staging });
+    for (0..50) |_| {
+        g.warm(&items);
+        try g.arm(&items, 2);
+        try g.check();
+    }
+    g.warm(&items);
+    g.close();
+    try testing.expect(Gate.nowNs() - t0 < 30 * std.time.ns_per_s);
+}
+
+test "engram gate: a watch is refused at start unless the worker has cores of its own" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer inline for (.{ "TF_DSV41_ENGRAM_GATE", "TF_DSV41_ENGRAM_SPIN_US", "TF_DSV41_ENGRAM_CPU" }) |k| {
+        _ = env.unsetenv(k);
+    };
+    _ = env.setenv("TF_DSV41_ENGRAM_GATE", "1", 1);
+    _ = env.setenv("TF_DSV41_ENGRAM_SPIN_US", "5000", 1);
+    _ = env.unsetenv("TF_DSV41_ENGRAM_CPU");
+    try testing.expectError(error.InvalidEnvironment, settings());
+    _ = env.setenv("TF_DSV41_ENGRAM_CPU", "off", 1);
+    try testing.expectError(error.InvalidEnvironment, settings());
+    _ = env.setenv("TF_DSV41_ENGRAM_CPU", "auto", 1);
+    try testing.expectEqual(5 * std.time.ns_per_ms, (try settings()).spin_ns);
+    _ = env.setenv("TF_DSV41_ENGRAM_SPIN_US", "0", 1);
+    _ = env.unsetenv("TF_DSV41_ENGRAM_CPU");
+    try testing.expectEqual(0, (try settings()).spin_ns);
+}
+
+fn gateRounds(spin_ns: u64) !void {
     const a = std.heap.c_allocator;
     var ids_buf: [eh.max_layers]u32 = undefined;
     const fh = try fixtureHost(a, &ids_buf);
@@ -462,7 +637,7 @@ test "engram gate: the worker stages the old path's rows (row mode padding inclu
     const dim: usize = 32;
     const layers = h.layer_ids;
     var fake: FakeRows = .{};
-    const s: Settings = .{ .on = true, .rows = 16 };
+    const s: Settings = .{ .on = true, .rows = 16, .spin_ns = spin_ns };
     const cols = h.headShard(0, 2)[1] * dim;
     const ctl = try a.alloc(i64, ctl_n);
     defer a.free(ctl);

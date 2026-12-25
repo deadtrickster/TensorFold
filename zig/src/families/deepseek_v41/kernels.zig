@@ -10,6 +10,16 @@ pub const kv_glue = @import("kernels_kv_glue.zig");
 pub const replay = @import("kernels_replay.zig");
 pub const ops = @import("kernels_ops.zig");
 pub const release = @import("kernels_release.zig");
+pub const plain_blas = @import("plain_blas.zig");
+pub const engram_x8 = @import("engram_x8.zig");
+pub const ix_wp = @import("ix_wp.zig");
+/// TF_DSV41_MHC_PF_FUSED: a prefill mHC site and its finish in one pass (mhc_pf_fused.cuh in dsv41_mhc_pf)
+pub const mhc_pf_fused = @import("kernels_mhc_pf.zig");
+pub const attn_pf = @import("kernels_attn_pf.zig");
+pub const attn_rms2 = @import("kernels_attn_rms2.zig");
+pub const attn_wr = @import("kernels_attn_wr.zig");
+pub const pfplain = @import("kernels_pfplain.zig");
+pub const pfd_join = @import("kernels_pfd_join.zig");
 /// sampling.cu (its own module, loaded by the keyed sampler)
 pub const sampling = @import("sampling_kernels.zig");
 
@@ -62,6 +72,17 @@ const Lin2Blob = struct {
 };
 pub const lin2_image: []const u8 = &Lin2Blob.bytes;
 
+/// x3gm_fp8.cu (TF_DSV41_PF_MOE_FP8): optional sm_89+ / sm_121 FP8 QMMA.16832 routed MoE prefill fatbin.
+const X3gmFp8Blob = struct {
+    pub const bytes align(16) = @embedFile("dsv41_fatbin_dsv41_x3gm_fp8").*;
+};
+pub const x3gm_fp8_image: []const u8 = &X3gmFp8Blob.bytes;
+
+/// pfplain.cu (TF_DSV41_PF_DENSE_PLAIN): optional sm_89+ image, a prompt's dense products on plain 8-bit copies.
+const PfplainBlob = struct {
+    pub const bytes align(16) = @embedFile("dsv41_fatbin_dsv41_pfplain").*;
+};
+
 /// The release-format images (sm_121a only, zig/build/dsv41_units.zig `release`); empty when the build has none.
 pub const release_images = struct {
     pub const proj: []const u8 = &Blob("dsv41_fatbin_dsv41_rel").bytes;
@@ -92,6 +113,15 @@ pub const Kernels = struct {
     ops: ops.Functions,
     sms: usize,
     rel: ?Release = null,
+    plain_blas: ?*plain_blas.PlainBlas = null,
+    pfd_fp8_scratch: ?*ops.PfdFp8Scratch = null,
+    x3gm_fp8_mod: ?cuda.Module = null,
+    /// TF_DSV41_ATTN_PF_CUDA, resolved only when set
+    attn_pf: ?attn_pf.Set = null,
+    /// TF_DSV41_ATTN_PF_X8, resolved only when set
+    attn_pf_x8: ?attn_pf.x8.Set = null,
+    /// TF_DSV41_ATTN_RMS2_CUDA, resolved only when set
+    attn_rms2: ?cuda.Function = null,
 
     /// Loads every module and resolves every instance the launches can use.
     pub fn load(ctx: *const cuda.Context) !Kernels {
@@ -100,6 +130,12 @@ pub const Kernels = struct {
         const d = ctx.d;
         var k: Kernels = undefined;
         k.rel = null;
+        k.plain_blas = null;
+        k.pfd_fp8_scratch = null;
+        k.x3gm_fp8_mod = null;
+        k.attn_pf = null;
+        k.attn_pf_x8 = null;
+        k.attn_rms2 = null;
         const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
         var loaded: usize = 0;
@@ -115,13 +151,109 @@ pub const Kernels = struct {
         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
         const m = k.mods;
         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+        try k.ops.resolveEngramFp8(m[11], optin);
+        if (try attn_pf.knob(env(attn_pf.name))) k.attn_pf = try attn_pf.Set.resolve(m[7], optin);
+        if (try attn_pf.x8.knob(env(attn_pf.x8.name))) {
+            const products = for (k.ops.pfd_fp8) |of| { // wo_a's, at every width `takes` allows
+                if (of[1] == null) break false;
+            } else true;
+            if (!ops.PfdFp8Scratch.enabled() or !products) {
+                std.log.scoped(.dsv41).err("TF_DSV41_ATTN_PF_X8=1 hands wo_a its input in 8 bits: it needs TF_DSV41_PF_DENSE_FP8 on and its kernels", .{});
+                return error.BadKnob;
+            }
+            k.attn_pf_x8 = try attn_pf.x8.Set.resolve(m[7], optin);
+        }
+        if (try pfd_join.knob(env(pfd_join.name))) {
+            if (!ops.PfdFp8Scratch.enabled() or k.ops.pfd_rot_quant_e4m3 == null or !pfd_join.served(k.ops.pfd_fp8)) {
+                std.log.scoped(.dsv41).err("TF_DSV41_PF_DENSE_JOIN=1 joins the 8-bit dense projections: it needs TF_DSV41_PF_DENSE_FP8 on and its kernels", .{});
+                return error.BadKnob;
+            }
+            k.ops.pfd_join = try pfd_join.Set.resolve(m[12..14], optin);
+        }
+        if (try attn_rms2.knob(env(attn_rms2.name))) k.attn_rms2 = try m[7].function(attn_rms2.symbol);
+        if (try attn_wr.knob(env(attn_wr.name))) k.ops.attn_wr = try attn_wr.Set.resolve(m[7], optin);
+        if (try attn_wr.few.knob(env(attn_wr.few.name))) k.ops.attn_few = try attn_wr.few.Set.resolve(m[7], optin);
+        if (try @import("sys").environment.read(bool, "TF_DSV41_NON_BOS_GUARD", false))
+            k.ops.non_bos_guard = try @import("kernels_non_bos_guard.zig").Set.load(d, if (available) &Blob("dsv41_fatbin_dsv41_router_guard").bytes else &.{});
+        errdefer if (k.ops.non_bos_guard) |*g| g.mod.unload();
+        if (try pfplain.knob(env(pfplain.name)) != .off) {
+            if (!ops.PfdFp8Scratch.enabled()) {
+                std.log.scoped(.dsv41).err("TF_DSV41_PF_DENSE_PLAIN takes the place of the 8-bit dense products: it needs TF_DSV41_PF_DENSE_FP8 on", .{});
+                return error.BadKnob;
+            }
+            k.ops.pf_plain = try pfplain.Set.load(d, &PfplainBlob.bytes, optin);
+        }
+        errdefer if (k.ops.pf_plain) |*x| x.mod.unload();
         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+        if (try @import("sys").environment.value(bool, "TF_DSV41_MHC_PF_FUSED", env("TF_DSV41_MHC_PF_FUSED"), false) and k.ops.mhc_pf_fused == null) return error.MhcPfFusedNotLoaded;
+        k.pfd_fp8_scratch = try ops.PfdFp8Scratch.create();
+        errdefer if (k.pfd_fp8_scratch) |sc| sc.deinit();
+        try k.loadX3gmFp8(d, optin);
+        errdefer if (k.x3gm_fp8_mod) |*xm| xm.unload();
         try k.loadLin2(d, blk: {
             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
             break :blk lm;
         });
+        k.plain_blas = plain_blas.PlainBlas.init(d) catch |e| blk: {
+            std.log.scoped(.dsv41).warn("plain_blas: cuBLASLt unavailable ({t})", .{e});
+            break :blk null;
+        };
+        if (try @import("sys").environment.read(bool, "TF_DSV41_PF_ROUTER_TC", false)) {
+            if (k.plain_blas != null and k.ops.router_select_logits != null) {
+                k.ops.pf_router_tc = true;
+                std.log.scoped(.dsv41).info("router tc: cuBLASLt BF16->FP32 Tensor Core prefill MoE router enabled (TF_DSV41_PF_ROUTER_TC=1)", .{});
+            } else {
+                std.log.scoped(.dsv41).warn("router tc: TF_DSV41_PF_ROUTER_TC=1 requested but cuBLASLt or tf_dsv41_router_select_logits unavailable; staying on router_gemv", .{});
+            }
+        }
+        if (try @import("sys").environment.read(bool, "TF_DSV41_ROUTER_WIDE", false)) {
+            if (k.ops.pf_router_tc) {
+                std.log.scoped(.dsv41).err("TF_DSV41_ROUTER_WIDE=1 does not go with TF_DSV41_PF_ROUTER_TC=1: both take a prompt's router", .{});
+                return error.BadKnob;
+            }
+            k.ops.router_wide = try k.mods[11].function(ops.rg.wide_symbol);
+            std.log.scoped(.dsv41).info("router wide: launches of more than 16 rows take wide_kernel, the same bytes (TF_DSV41_ROUTER_WIDE=1)", .{});
+        }
+        if (try @import("sys").environment.read(bool, "TF_DSV41_ROUTER_ROUND", false)) {
+            k.ops.router_round = try k.mods[11].function(ops.rg.round_symbol);
+            std.log.scoped(.dsv41).info("router round: rounds of 9 to 16 rows take round_kernel, the same bytes (TF_DSV41_ROUTER_ROUND=1)", .{});
+        }
         return k;
+    }
+
+    /// TF_DSV41_ENGRAM_X8's two kernels (router_gemv's module).
+    pub fn engramX8(k: *const Kernels) !engram_x8.Functions {
+        return .resolve(k.mods[11]);
+    }
+
+    /// TF_DSV41_IX_WP_KERNEL's kernel (router_gemv's module).
+    pub fn ixWp(k: *const Kernels) !cuda.Function {
+        return k.mods[11].function("tf_dsv41_ix_wp");
+    }
+
+    /// TF_DSV41_PF_MOE_FP8=1: load optional x3gm_fp8 fatbin (sm_89+ / sm_121 FP8 QMMA.16832 routed MoE prefill).
+    pub fn loadX3gmFp8(k: *Kernels, d: *const cuda.Driver, optin: u32) !void {
+        if (!try exl3.gmFp8()) return;
+        const gm_v2 = try @import("sys").environment.value(u8, "TF_DSV41_GM_V2", env("TF_DSV41_GM_V2"), 0);
+        if (gm_v2 == 0) {
+            std.log.scoped(.dsv41).warn("x3gm fp8: TF_DSV41_PF_MOE_FP8=1 requires TF_DSV41_GM_V2 != 0; staying on FP16 x3gm", .{});
+            return;
+        }
+        if (x3gm_fp8_image.len == 0) {
+            std.log.scoped(.dsv41).warn("x3gm fp8: TF_DSV41_PF_MOE_FP8=1 requested but binary was built without dsv41_x3gm_fp8 fatbin; staying on FP16 x3gm", .{});
+            return;
+        }
+        var m = try cuda.Module.load(d, x3gm_fp8_image);
+        errdefer m.unload();
+        try k.exl3.resolveFp8(m, optin);
+        if (k.exl3.gm_fp8 == null) {
+            m.unload();
+            std.log.scoped(.dsv41).warn("x3gm fp8: dynamic shared memory limit ({d} B) too small; staying on FP16 x3gm", .{optin});
+            return;
+        }
+        k.x3gm_fp8_mod = m;
+        std.log.scoped(.dsv41).info("x3gm fp8: native QMMA.16832 routed MoE prefill loaded (TF_DSV41_PF_MOE_FP8=1)", .{});
     }
 
     /// TF_DSV41_LIN2: lin2.cu's module and instances (dense.Ops); refused when the build has no lin2 fatbin.
@@ -168,8 +300,13 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(k: *Kernels) void {
+        if (k.plain_blas) |pb| pb.deinit();
+        if (k.pfd_fp8_scratch) |sc| sc.deinit();
+        if (k.x3gm_fp8_mod) |*xm| xm.unload();
         if (k.rel) |*r| r.unload();
         if (k.dense.lin2) |*l| l.module.unload();
+        if (k.ops.non_bos_guard) |*g| g.mod.unload();
+        if (k.ops.pf_plain) |*x| x.mod.unload();
         for (&k.mods) |*m| m.unload();
     }
 
@@ -180,7 +317,7 @@ pub const Kernels = struct {
 
     /// Attention, top-k, mHC, router, pfdense, Engram gate and L2 launches on one stream.
     pub fn others(k: *const Kernels, s: cuda.Stream) ops.Ops {
-        return .{ .f = &k.ops, .s = s };
+        return .{ .f = &k.ops, .s = s, .pfd_scratch = k.pfd_fp8_scratch, .plain_blas = k.plain_blas };
     }
 
     pub fn kvStore(k: *const Kernels, s: cuda.Stream) kv_glue.Ops {
@@ -219,8 +356,18 @@ test {
     _ = kv_glue;
     _ = release;
     _ = @import("release_split.zig");
+    _ = engram_x8;
+    _ = ix_wp;
+    _ = attn_pf;
+    _ = attn_rms2;
+    _ = attn_wr;
+    _ = pfplain;
+    std.testing.refAllDecls(pfplain);
+    std.testing.refAllDecls(pfplain.Set);
+    _ = pfd_join;
     std.testing.refAllDecls(@import("kernels_replay_release.zig"));
     _ = @import("kernels_shapes.zig");
+    _ = @import("bias_count.zig");
 }
 
 test "DeepSeek refuses pre-cluster GPUs before loading any image" {

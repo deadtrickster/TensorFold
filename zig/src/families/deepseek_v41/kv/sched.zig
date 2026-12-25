@@ -169,7 +169,17 @@ pub const Floor = struct {
 
 pub const Settings = struct {
     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+    /// TF_DSV41_PF_GROUP: a round's rows while one prompt is read and no other request is in, or in turns (0: `rows`)
+    alone_rows: u64 = 0,
+    /// TF_DSV41_PF_GROUP_COMPANY: after another request was in beside a prompt, groups of half the size for so many of its rows
+    company_rows: u64 = 0,
+    decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
+    turns: bool = false, // TF_DSV41_LAYER_TURNS: a piece beside decoders is cut between layers, so it takes the full rows
+    debt_bound: bool = false, // TF_DSV41_DEBT_BOUND: a new decoder is owed the last piece alone
+    oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+    /// TF_DSV41_ENDING_FIRST: while a waiting prompt can end its reading within a round, no longer one gets rows beside it
+    ending_first: bool = false,
     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
     concurrent: u64 = 1,
@@ -182,7 +192,16 @@ pub const Settings = struct {
     pub fn fromEnv() !Settings {
         var s: Settings = .{};
         if (try envInt("TF_DSV41_PREFILL_ROWS")) |v| s.rows = v;
+        if (try envInt("TF_DSV41_PREFILL_DECODE_ROWS")) |v| s.decode_rows = v;
+        s.debt_bound = try @import("sys").environment.read(bool, "TF_DSV41_DEBT_BOUND", false);
+        if (try envInt("TF_DSV41_PREFILL_OLDEST_PCT")) |pct| {
+            if (pct > 100) return error.BadSettings;
+            s.oldest_pct = pct;
+        }
         if (try envInt("TF_DSV41_BATCH_SHORT")) |v| s.short = v;
+        if (try envInt("TF_DSV41_PF_GROUP_COMPANY")) |v| s.company_rows = v;
+        s.ending_first = try @import("sys").environment.read(bool, "TF_DSV41_ENDING_FIRST", false);
+        if (s.ending_first and s.oldest_pct != 0) return error.BadSettings; // the oldest's reserve is what it takes away
         if (try envFloat("TF_DSV41_PREFILL_SHARE")) |v| s.share = v;
         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
         if (try envInt("TF_DSV41_PREFILL_CONCURRENT")) |v| s.concurrent = v;
@@ -270,11 +289,30 @@ pub const Seq = struct {
     cached: u64 = 0, // the tokens its saved prefix gave it at admission
     save_at: ?u64, // the replay point still to snapshot at
     decoding: bool = false,
+    /// rows it still reads in smaller groups, for the next request that comes (Settings.company_rows)
+    company: u64 = 0,
     long: bool = false,
     price: ?Price = null,
     /// its NVMe entry failed to restore: this round's plan stands, its pieces do not run, it starts over after it
     damaged: bool = false,
+    /// TF_DSV41_SESSION_MARKS: the target's mark rows (ascending, `setCuts`); a piece ends at the next one, so its
+    /// snapshot closes the sequence's turn in the round and the budget left goes to the others
+    cuts: [max_cuts]u64 = undefined,
+    n_cuts: usize = 0,
+
+    /// The row the next piece runs toward: the next mark, else the save point, else the prompt's last row.
+    fn target(x: *const Seq) u64 {
+        var to = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
+        for (x.cuts[0..x.n_cuts]) |c| if (c > x.done) {
+            to = @min(to, c);
+            break;
+        };
+        return to;
+    }
 };
+
+/// The most mark rows a sequence carries (kv/marks.zig max_cuts).
+pub const max_cuts: usize = 8;
 
 /// Rows [start, end) of `key`'s prompt; `save`: snapshot after; `run`: false for a damaged entry's planned piece.
 pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
@@ -322,6 +360,10 @@ pub const Round = struct {
     }
 };
 
+/// With TF_DSV41_ENDING_FIRST: reading turns in a row the oldest waiting prompt may go without a row, whatever comes beside it;
+/// the next one gives it half.
+pub const most_put_off: u32 = 4;
+
 pub const Planner = struct {
     gpa: std.mem.Allocator,
     s: Settings,
@@ -330,6 +372,7 @@ pub const Planner = struct {
     rows_now: ?u64 = null, // the rows of the last prefill round (adaptive rows)
     counts: Counts = .{},
     mem_since: std.AutoHashMapUnmanaged(usize, f64) = .empty, // a request the floor holds back: since when (seconds)
+    put_off: u32 = 0, // reading turns in a row in which the oldest waiting prompt got no row (most_put_off)
 
     pub fn init(gpa: std.mem.Allocator, s: Settings) Planner {
         return .{ .gpa = gpa, .s = s, .fair = .{ .share = s.share } };
@@ -448,6 +491,14 @@ pub const Planner = struct {
         return null;
     }
 
+    /// The target's mark rows for an admitted request (target.zig `begin`, after its resume): its pieces end at each.
+    pub fn setCuts(p: *Planner, key: usize, cuts: []const u64) void {
+        const x = p.find(key) orelse return;
+        const k = @min(cuts.len, max_cuts);
+        @memcpy(x.cuts[0..k], cuts[0..k]);
+        x.n_cuts = k;
+    }
+
     /// The admitted request's entry failed to restore: the plan stands, its pieces do not run, then it prefills from 0.
     pub fn damaged(p: *Planner, key: usize) void {
         if (p.find(key)) |x| x.damaged = true;
@@ -464,6 +515,7 @@ pub const Planner = struct {
         defer waiting.deinit(p.gpa);
         for (p.seqs.items) |*x| if (!x.decoding and x.done < x.n - 1) try waiting.append(p.gpa, x);
         var budget: u64 = if (waiting.items.len > 0) try p.roundRows(waiting.items, mem) else p.s.rows;
+        const cut_by_memory = budget != p.s.rows;
         std.mem.sort(*Seq, waiting.items, {}, struct {
             fn less(_: void, a: *Seq, b: *Seq) bool {
                 const la = a.n - 1 - a.done;
@@ -471,18 +523,76 @@ pub const Planner = struct {
                 return la < lb or (la == lb and a.submitted < b.submitted);
             }
         }.less);
+        // TF_DSV41_LAYER_TURNS: the decoders write between a piece's layers, so it is not held small for them, unless another
+        // prompt waits that a piece could end: its first token would wait for the long one's whole piece
+        const ending = waiting.items.len > 1 and waiting.items[0].n - 1 - waiting.items[0].done <= p.s.rows;
+        const turned = decoding and p.s.turns and !ending;
+        if (decoding and p.s.decode_rows > 0 and !turned) budget = @min(budget, p.s.decode_rows);
+        // a whole group for the one request there is, or beside decoders in turns; not when memory has cut the rows
+        if (!cut_by_memory and (turned or (p.seqs.items.len == 1 and waiting.items.len == 1))) budget = @max(budget, if (!turned and waiting.items[0].company > 0) p.s.alone_rows / 2 else p.s.alone_rows);
+        // Reserve a minimum for the oldest prompt when eligible. Spend slack
+        // on the usual shortest-first pass, including on that arrival itself.
+        // A session cut may make even a very long prompt need only a few rows.
+        var oldest: ?*Seq = null;
+        var reserved: u64 = 0;
+        // TF_DSV41_ENDING_FIRST: a short request's reading takes two rounds (to its save point, then its last rows): the rest of
+        // both would go to the long prompt, and the short one's first word would wait for it. The rows put off are read after it.
+        // The rules above say how many rows the round has, this one whose they are.
+        var first_only = p.s.ending_first and allow and waiting.items.len > 1 and waiting.items[0].n - 1 - waiting.items[0].done <= budget;
+        // the bound: after `most_put_off` turns without a row the oldest prompt gets half a round, whoever took the others
+        const due = p.s.ending_first and allow and p.put_off >= most_put_off;
+        const pct = if (due) 50 else p.s.oldest_pct;
+        if (pct != 0 and waiting.items.len > 1 and budget != 0) {
+            var first = waiting.items[0];
+            for (waiting.items[1..]) |candidate| {
+                if (candidate.submitted < first.submitted) first = candidate;
+            }
+            if (first != waiting.items[0] and (allow or first.n - 1 - first.done <= p.s.short)) {
+                const fraction: u64 = @intCast(@as(u128, budget) * pct / 100);
+                const share = @min(budget, @max(grid, fraction / grid * grid));
+                reserved = pieceEnd(first.done, first.target(), share, grid) - first.done;
+                oldest = first;
+                if (due) first_only = false; // else the oldest is the one that ends now: nobody older waits
+            }
+        }
+        const senior: ?usize = if (waiting.items.len == 0) null else blk: {
+            var o = waiting.items[0];
+            for (waiting.items[1..]) |x| if (x.submitted < o.submitted) {
+                o = x;
+            };
+            break :blk o.key;
+        };
         for (waiting.items) |x| {
             const left = x.n - 1 - x.done;
-            if (budget == 0 or (left > p.s.short and !allow)) continue;
-            const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
-            const end = pieceEnd(x.done, target, budget, grid);
+            if (budget == 0) break;
+            if (first_only and left > budget) continue;
+            if (decoding and p.fair.rounds == 0) continue;
+            if (left > p.s.short and !allow) continue;
+            if (x == oldest) reserved = 0;
+            const spend = budget -| reserved;
+            if (spend == 0) continue;
+            const end = pieceEnd(x.done, x.target(), spend, grid);
+            // pieceEnd normally guarantees one grid step, even if it would
+            // consume the rows that this round has set aside for the oldest.
+            if (reserved != 0 and end - x.done > spend) continue;
             const save = x.save_at != null and end == x.save_at.?;
             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
             budget -|= end - x.done;
+            x.company -|= end - x.done;
             x.done = end;
             if (save) x.save_at = null;
         }
+        // Only its own rows clear the count. A round without a turn to read, or without a row for anybody, neither counts nor clears.
+        if (senior) |key| {
+            const got = for (out.items) |x| {
+                if (x.key == key) break true;
+            } else false;
+            if (got) p.put_off = 0 else if (allow and out.items.len > 0) p.put_off += 1;
+        } else p.put_off = 0;
+        if (p.seqs.items.len > 1) for (waiting.items) |x| {
+            x.company = p.s.company_rows;
+        };
         for (p.seqs.items) |*x| if (!x.decoding and x.done == x.n - 1) {
             if (!x.damaged) try finals.append(p.gpa, x.key);
             x.decoding = true;
@@ -505,6 +615,12 @@ pub const Planner = struct {
         p.counts.rowsAt(rows);
         p.rows_now = rows;
         return rows;
+    }
+
+    /// The one prompt there is had company lately: another request may come at any moment, and the queue is worth a look only
+    /// when the card is through with the round, or one that comes meanwhile waits for the whole next group too.
+    pub fn watchful(p: *const Planner) bool {
+        return p.s.alone_rows > 0 and p.seqs.items.len == 1 and !p.seqs.items[0].decoding and p.seqs.items[0].company > 0;
     }
 
     /// A request left the slots (finished, cancelled, failed).
@@ -530,9 +646,23 @@ pub const Planner = struct {
             x.long = x.n > p.s.long_prompt;
             x.save_at = if (p.s.sessions) snapshotPoint(x.n) else null;
         };
-        var prefilling = false;
-        for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;
-        p.fair.after(piece_s, decode_s, prefilling);
+        var decoders: usize = 0;
+        for (p.seqs.items) |x| decoders += @intFromBool(x.decoding);
+        // TF_DSV41_DEBT_BOUND (TensorFold 79e082b8ae, ajbmachon): with nobody decoding, only this piece carries over
+        if (p.s.debt_bound and decoders == 0) p.fair.debt = 0;
+        p.fair.after(piece_s, decode_s, decoders < p.seqs.items.len);
+    }
+
+    /// A slice of a piece took `slice_s`: the decoders' rounds until their share of it is paid, one at least. `w.round`:
+    /// one round's seconds, null when nobody decodes. `w.arrived`: somebody waits for the piece's end; the writers then get
+    /// their one round a slice, and the rest stays owed until the piece is through. False: no further cut is worth making.
+    pub fn turn(p: *Planner, slice_s: f64, w: anytype) bool {
+        p.fair.after(slice_s, 0, true);
+        while (!p.fair.allow(true)) {
+            p.fair.after(0, w.round(w.ctx) orelse return false, true);
+            if (w.arrived(w.ctx)) return true;
+        }
+        return true;
     }
 };
 
@@ -595,4 +725,94 @@ test "a prompt that leaves mid-prefill is kept at its last grid point, if that i
 test {
     _ = @import("sched_test.zig");
     _ = @import("sched_crash_test.zig");
+}
+
+test "oldest share also uses the unclaimed part of a round after short requests" {
+    var p = Planner.init(std.testing.allocator, .{ .rows = 1024, .oldest_pct = 25 });
+    defer p.deinit();
+    var out: std.ArrayList(Piece) = .empty;
+    defer out.deinit(p.gpa);
+    var finals: std.ArrayList(usize) = .empty;
+    defer finals.deinit(p.gpa);
+    try p.seqs.append(p.gpa, .{ .key = 1, .n = 206770, .submitted = 1, .done = 0, .save_at = null });
+    try p.seqs.append(p.gpa, .{ .key = 2, .n = 17, .submitted = 2, .done = 0, .save_at = null });
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqualSlices(usize, &.{2}, finals.items);
+    try std.testing.expectEqual(@as(u64, 1008), p.seqs.items[0].done);
+    try std.testing.expectEqual(@as(usize, 2), out.items.len);
+    p.ended(2);
+    try p.seqs.append(p.gpa, .{ .key = 3, .n = 30000, .submitted = 3, .done = 0, .save_at = null });
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqualSlices(Piece, &.{
+        .{ .key = 3, .start = 0, .end = 768, .save = false },
+        .{ .key = 1, .start = 1008, .end = 1264, .save = false },
+    }, out.items);
+}
+
+test "an admitted long prompt keeps making progress beside a rolling set of shorter turns" {
+    const t = std.testing;
+    for ([_]u64{ 0, 25 }) |pct| {
+        var p = Planner.init(t.allocator, .{ .oldest_pct = pct, .rows = 1024 });
+        defer p.deinit();
+        var out: std.ArrayList(Piece) = .empty;
+        defer out.deinit(p.gpa);
+        var finals: std.ArrayList(usize) = .empty;
+        defer finals.deinit(p.gpa);
+        try p.seqs.append(p.gpa, .{ .key = 1, .n = 206770, .submitted = 1, .done = 0, .save_at = null });
+        var next: usize = 2;
+        var finished: usize = 0;
+        var turn: usize = 0;
+        while (turn < 808 and !p.seqs.items[0].decoding) : (turn += 1) {
+            while (p.seqs.items.len < 4) : (next += 1) {
+                try p.seqs.append(p.gpa, .{ .key = next, .n = 16385, .submitted = @floatFromInt(next), .done = 0, .save_at = null });
+            }
+            const before = p.seqs.items[0].done;
+            try p.plan(null, &out, &finals);
+            const after = p.seqs.items[0].done;
+            if (pct == 0) try t.expectEqual(before, after) else try t.expect(after - before >= 256 or after == 206769);
+            for (finals.items) |k| if (k != 1) {
+                p.ended(k);
+                finished += 1;
+            };
+            p.after(0.25, 0);
+        }
+        try t.expect(finished > 30);
+        try t.expectEqual(@as(u64, if (pct == 0) 0 else 206769), p.seqs.items[0].done);
+    }
+}
+
+test "oldest reservation respects mark cuts, save points and decode fairness" {
+    var p = Planner.init(std.testing.allocator, .{ .rows = 1024, .oldest_pct = 25, .decode_rows = 512 });
+    defer p.deinit();
+    var out: std.ArrayList(Piece) = .empty;
+    defer out.deinit(p.gpa);
+    var finals: std.ArrayList(usize) = .empty;
+    defer finals.deinit(p.gpa);
+    try p.seqs.append(p.gpa, .{ .key = 1, .n = 206770, .submitted = 1, .done = 0, .save_at = 176 });
+    try p.seqs.append(p.gpa, .{ .key = 2, .n = 30000, .submitted = 2, .done = 0, .save_at = null });
+    try p.seqs.append(p.gpa, .{ .key = 3, .n = 9, .submitted = 3, .done = 8, .save_at = null, .decoding = true });
+    p.setCuts(1, &.{48});
+    p.fair.rounds = 0;
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    p.after(0.125, 0.01);
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    p.after(0, 0.25);
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqualSlices(Piece, &.{
+        .{ .key = 2, .start = 0, .end = 464, .save = false },
+        .{ .key = 1, .start = 0, .end = 48, .save = false },
+    }, out.items);
+    p.after(0.125, 0.25);
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqualSlices(Piece, &.{
+        .{ .key = 2, .start = 464, .end = 848, .save = false },
+        .{ .key = 1, .start = 48, .end = 176, .save = true },
+    }, out.items);
+    try std.testing.expectEqual(null, p.seqs.items[0].save_at);
+    p.ended(1);
+    p.after(0.125, 0.25);
+    try p.plan(null, &out, &finals);
+    try std.testing.expectEqualSlices(Piece, &.{.{ .key = 2, .start = 848, .end = 1360, .save = false }}, out.items);
 }

@@ -22,6 +22,8 @@ pub fn steps(b: *std.Build) void {
         } else {
             const fwd_step = b.step("test-dsv41-forward", "Host forward and prompt plan checks");
             _ = @import("shard_helper.zig").attach(b, fwd_step, check, 4);
+            const groups = b.addTest(.{ .root_module = root, .filters = &.{"TF_DSV41_PF_GROUP"} });
+            b.step("test-dsv41-group", "Grouped prefill segments (part of test-dsv41-forward)").dependOn(&b.addRunArtifact(groups).step);
         }
     }
     const linux = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });

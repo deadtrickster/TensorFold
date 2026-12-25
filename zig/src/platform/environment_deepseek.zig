@@ -3,6 +3,14 @@ pub fn rules(comptime Rule: type) @TypeOf(Rules(Rule).all) {
     return Rules(Rule).all;
 }
 
+pub fn programCases(comptime Case: type) []const Case {
+    return &.{
+        .{ .name = "TF_DSV41_PROGRAMS_MAX", .raw = "0", .n = 0 },
+        .{ .name = "TF_DSV41_PROGRAMS_MAX", .raw = "128", .n = 128 },
+        .{ .name = "TF_DSV41_PROGRAMS_MAX", .raw = "4294967295", .n = 4294967295 },
+    };
+}
+
 fn Rules(comptime Rule: type) type {
     return struct {
         const all = [_]Rule{
@@ -11,6 +19,7 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_ACCEPT_LOG", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_PHASES_OUT", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_PREPARED", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+            .{ .name = "TF_DSV41_GRAPH_PROFILE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_PROFILE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_TRACE_TOKENS", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
             .{ .name = "TF_DSV41_CALIB_DIR", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding stored cost tables" },
@@ -35,6 +44,7 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", .scope = .dsv41, .kind = .real, .max = 9223372036, .trim = " \t", .forms = "a finite number from 0 to 9223372036 (default 30)" },
             .{ .name = "TF_DSV41_ENGRAM_WAIT_S", .scope = .dsv41, .kind = .real, .max = 18446744073, .trim = " \t", .forms = "a finite number from 0 to 18446744073 (default 300)" },
             .{ .name = "TF_DSV41_GRAPHS_MAX", .scope = .dsv41, .kind = .u32, .max = 2147483647, .blank_default = false, .forms = "a whole graph-cache maximum from 0 to 2147483647 (unset: 48)" },
+            .{ .name = "TF_DSV41_PROGRAMS_MAX", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole program-cache maximum from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited)" },
             .{ .name = "TF_DSV41_GRAPH_BUCKET", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t\r\n", .forms = "a whole count 1..4294967295 (default 2048)" },
             .{ .name = "TF_DSV41_GRAPH_BUCKET_GROW", .scope = .dsv41, .kind = .positive_real, .min = 1, .max = 16, .blank_default = false, .forms = "a finite graph bucket growth factor from 1 to 16 (unset: 1.25)" },
             .{ .name = "TF_DSV41_GRAPH_ROWS_MAX", .scope = .dsv41, .kind = .u64, .trim = " \t\r\n", .forms = "a whole count 0..18446744073709551615 (default 64)" },
@@ -69,18 +79,26 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_SESSIONS_DISK_URING", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring)" },
             .{ .name = "TF_DSV41_ENGRAM_WARM", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_STALL_EXIT_S", .scope = .dsv41, .kind = .u64, .max = 18446744073, .blank_default = false, .forms = "whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog)" },
+            .{ .name = "TF_DSV41_GM_FP8_WIDE", .scope = .dsv41, .kind = .u64, .min = 1024, .max = 16384, .step = 256, .zero_ok = true, .trim = " ", .forms = "a whole count of rows 0 or 1024..16384, a multiple of 256 (default 0)" },
             .{ .name = "TF_DSV41_GM_GU2", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_4K", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_4K_MEMORY_OK", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_OVERLAP_SITE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_TBO", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_INDEX_BOUND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_LAYER_HASH_UPPER", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_DS_HEAD2", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_INDEX_TP_SHARD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_SHORT_IDX_SKIP", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_X3LD_EPI", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_DENSE", .scope = .dsv41, .kind = .word, .words = &.{ "off", "0", "no", "false", "fused" }, .word_values = &.{ 0, 0, 0, 0, 1 }, .fold = true, .trim = " ", .forms = "off or 0 or no or false or fused" },
             .{ .name = "TF_DSV41_GM_V2", .scope = .dsv41, .kind = .word, .words = &.{ "0", "1", "split" }, .fold = false, .trim = " \t", .forms = "0 or 1 or split" },
             .{ .name = "TF_DSV41_PF_DENSE_CFG", .scope = .dsv41, .kind = .pair, .max = 7, .trim = " ", .pair_default = 8, .forms = "configuration id 0-7, optionally followed by group 1-1024 (default 8)" },
             .{ .name = "TF_DSV41_PF_OVERLAP", .scope = .dsv41, .kind = .u64, .max = 8, .trim = " ", .forms = "a whole count 0..8 (default 0)" },
             .{ .name = "TF_DSV41_MHC_SITE_ROWS", .scope = .dsv41, .kind = .u64, .min = 256, .max = 4096, .step = 16, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 256..4096, a multiple of 16 (default 0)" },
+            .{ .name = "TF_DSV41_PF_GROUP", .scope = .dsv41, .kind = .u32, .min = 2, .max = 8, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 2..8 (default 0)" },
+            .{ .name = "TF_DSV41_PF_GROUP_SIDE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+            .{ .name = "TF_DSV41_PF_GROUP_SIDE_ENGRAM", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
             .{ .name = "TF_DSV41_PF_TBO_GM_SMS", .scope = .dsv41, .kind = .u32, .min = 8, .max = 48, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 8..48 (default 0)" },
             .{ .name = "TF_DSV41_STREAM_RB", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 4 }, .trim = " ", .forms = "a whole count 0 / 1 / 2 / 4 (default 0)" },
             .{ .name = "TF_DSV41_MHC_PFDEC", .scope = .dsv41, .kind = .u64, .max = 64, .trim = " \t", .forms = "a whole count 0..64 (default 0)" },
@@ -133,6 +151,7 @@ fn Rules(comptime Rule: type) type {
             .{ .name = "TF_DSV41_BOOT_MEASURED", .scope = .dsv41, .kind = .word, .words = &.{ "auto", "1", "on", "yes", "true", "0", "off", "no", "false" }, .word_values = &.{ 0, 1, 1, 1, 1, 2, 2, 2, 2 }, .fold = true, .trim = " \t\r\n", .word_fallback = 0, .forms = "auto or 1 or on or yes or true or 0 or off or no or false" },
             .{ .name = "TF_DSV41_KV_SPLIT_COMPACT", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "no", "false", "1", "on", "yes", "true", "force" }, .word_values = &.{ 0, 0, 0, 0, 1, 1, 1, 1, 2 }, .fold = true, .trim = " \t", .forms = "0 or off or no or false or 1 or on or yes or true or force" },
             .{ .name = "TF_DSV41_PREFILL_CHUNK", .scope = .dsv41, .kind = .u32, .min = 32, .max = 4096, .step = 16, .trim = " ", .forms = "a whole count 32..4096, a multiple of 16 (default automatic)" },
+            .{ .name = "TF_DSV41_CALIB_DIGEST", .scope = .dsv41, .kind = .u32, .trim = " \t\r\n", .max = 50, .forms = "repeats from 0 to 50 of the logits digest after a boot measurement (0: none)" },
             .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .scope = .dsv41, .kind = .u32, .trim = " \t\r\n", .max = 600000, .forms = "whole milliseconds from 0 to 600000 (0: no limit)" },
             .{ .name = "TF_DSV41_RELEASE_PREVIEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
         };

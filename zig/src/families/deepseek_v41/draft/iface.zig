@@ -4,6 +4,18 @@ const lanes = @import("lanes");
 const dspark = @import("dspark.zig");
 const sessions = @import("sessions");
 
+/// Sparse proposal distribution emitted by DSpark for 100% unbiased Exact Maximal Coupling (ABI matches sampling.cu).
+pub const EmcProposal = extern struct {
+    draft_tok: i32 = -1,
+    keep: i32 = 0,
+    q_chosen: f64 = 0.0,
+    ids: [128]i32 = @splat(0),
+    probs: [128]f64 = @splat(0.0),
+};
+comptime {
+    std.debug.assert(@sizeOf(EmcProposal) == 1552);
+}
+
 /// One slot's verify rows: row 0 the pending token at `start`; row r attends cache + `parents`, keyed at `draws[r]`.
 pub const Segment = struct {
     slot: u32,
@@ -15,10 +27,21 @@ pub const Segment = struct {
     masks: []const u32 = &.{}, // structured output: each row's allowed bits (rows x words, lanes/grammar.zig); empty: none
     logprobs: ?u8 = null,
     logrows: []lanes.logprob.Row = &.{},
+    emc: ?[]const EmcProposal = null,
 };
 
 /// A slot's last rows' taps (bf16 [rows, 3 x hidden] at `address`); `map`: tree window row -> taps row (branches.zig).
 pub const Taps = struct { address: u64, rows: u32, stride: u32, map: ?[]const u32 = null };
+
+/// Per-request prompt boundaries and the host's cancellation check, borrowed for this pass only.
+pub const Marks = struct {
+    starts: []const u32 = &.{},
+    shared: []const u32 = &.{},
+    cancel: ?lanes.stream.CancelCheck = null,
+};
+
+/// A prompt whose every row is scored (`prompt_logprobs`): one row a prompt token after the first, into `rows`.
+pub const Score = struct { gpa: std.mem.Allocator, k: u8, rows: *std.ArrayList(lanes.logprob.Row) };
 
 pub const Target = struct {
     ptr: *anyopaque,
@@ -43,6 +66,8 @@ pub const Target = struct {
         /// Prompt in pieces between rounds (kv/sched.zig): `begin`, `piece`s, `finish`. null: whole prompts.
         begin: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32) anyerror!Begun = null,
         piece: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void = null,
+        /// Inside `piece`, after other slots' windows (TF_DSV41_LAYER_TURNS): its slot current again. null: never cut.
+        resume_piece: ?*const fn (ptr: *anyopaque) anyerror!void = null,
         finish: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 = null,
         /// TF_DSV41_TAIL_JOIN: `finish` short of the last token, so a round's shared window runs it. null: `finish`.
         tail: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!?u32 = null,
@@ -54,6 +79,14 @@ pub const Target = struct {
         warm: ?*const fn (ptr: *anyopaque, asks: []const Warm) void = null,
         /// Before `prefill`: the slot's prompt images (their rows replace placeholder ids); borrowed until it returns.
         images: ?*const fn (ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void = null,
+        /// Before `prefill`: the request's prompt cache key (one word per prompt row; an image's rows keyed by content).
+        key: ?*const fn (ptr: *anyopaque, slot: u32, key: []const u32) anyerror!void = null,
+        /// Before `prefill`: the request's message starts and shared prefixes, where a target may keep more snapshots
+        /// (TF_DSV41_SESSION_MARKS); borrowed until `prefill` returns. null: the target takes none.
+        marks: ?*const fn (ptr: *anyopaque, slot: u32, marks: Marks) anyerror!void = null,
+        /// Before `begin`: the slot's next prompt is scored: it runs from row 0, resumes nothing and is not kept; the
+        /// rows are in when `finish` returns. null: error.LogprobsUnsupported.
+        score: ?*const fn (ptr: *anyopaque, slot: u32, score: Score) anyerror!void = null,
         /// Before prompt completion: the first token's allowed bits; empty means no grammar.
         first_mask: ?*const fn (ptr: *anyopaque, slot: u32, bits: []const u32) void = null,
         /// After `prefill`: the prompt rows the slot took from kept state (its first row computed is this one).
@@ -78,6 +111,21 @@ pub const Target = struct {
         return (t.vtable.images orelse return error.NoImages)(t.ptr, slot, images);
     }
 
+    /// The request's prompt cache key for its next `prefill` (a target with no key hook ignores it).
+    pub fn setKey(t: Target, slot: u32, key: []const u32) !void {
+        if (t.vtable.key) |f| return f(t.ptr, slot, key);
+    }
+
+    /// The request's cut hints for its next `prefill` (a target with no marks hook ignores them).
+    pub fn setMarks(t: Target, slot: u32, m: Marks) !void {
+        if (t.vtable.marks) |f| return f(t.ptr, slot, m);
+    }
+
+    /// The slot's next prompt in pieces is scored (a target with no score hook refuses it).
+    pub fn setScore(t: Target, slot: u32, s: Score) !void {
+        return (t.vtable.score orelse return error.LogprobsUnsupported)(t.ptr, slot, s);
+    }
+
     /// The prompt rows the slot's last `prefill` took from kept state (0: none, or a target that keeps none).
     pub fn resumedRows(t: Target, slot: u32) u64 {
         return if (t.vtable.resumed) |f| f(t.ptr, slot) else 0;
@@ -92,7 +140,8 @@ pub const Target = struct {
     pub const Final = struct { slot: u32, ids: []const u32 };
 
     /// A slot's prompt `ids` (the whole prompt) rows [start, end) of a round; `save`: its snapshot right after them.
-    pub const Piece = struct { slot: u32, ids: []const u32, start: u64, end: u64, save: bool };
+    /// `failed`: where the callee leaves this piece's own failure, so that the round's others go on; null: the call fails.
+    pub const Piece = struct { slot: u32, ids: []const u32, start: u64, end: u64, save: bool, failed: ?*?anyerror = null };
 
     pub fn warm(t: Target, asks: []const Warm) void {
         if (t.vtable.warm) |f| f(t.ptr, asks);
@@ -138,6 +187,9 @@ pub const Target = struct {
     }
     pub fn piece(t: Target, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) !void {
         return (t.vtable.piece orelse return error.NoPieces)(t.ptr, slot, ids, start, end, save);
+    }
+    pub fn resumePiece(t: Target) !void {
+        return (t.vtable.resume_piece orelse return error.NoPieces)(t.ptr);
     }
     pub fn finish(t: Target, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) !u32 {
         return (t.vtable.finish orelse return error.NoPieces)(t.ptr, slot, ids, sampling, draw);
@@ -185,8 +237,8 @@ pub const Target = struct {
 /// One slot of a DSpark pass: its anchor (the pending token) at P and the keyed draft parameters.
 pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: dspark.Params };
 
-/// One slot's pass results: `block` drafts and confidences; for trees also candidates and pre-Markov base logits.
-pub const Proposal = struct { drafts: []u32, conf: []f32, cand: ?[]i32 = null, base: ?[]f32 = null };
+/// One slot's pass results: `block` drafts and confidences; optional coupled-Gumbel margins & EMC proposals; for trees also candidates and pre-Markov base logits.
+pub const Proposal = struct { drafts: []u32, conf: []f32, margin: ?[]f32 = null, emc: ?[]EmcProposal = null, cand: ?[]i32 = null, base: ?[]f32 = null };
 
 pub const Pass = struct {
     ptr: *anyopaque,
@@ -207,7 +259,13 @@ pub const Pass = struct {
         collect: ?*const fn (ptr: *anyopaque, out: []Proposal) anyerror!void = null,
         /// Before a speculated pass's verify window: start from its device pick (`sampled`: keyed). Null: none.
         arm: ?*const fn (ptr: *anyopaque, slot: u32, start: u64, rows: u32, sampled: bool) void = null,
+        /// Optional common draft width hint set by rank 0 before arming or proposing a multi-slot round.
+        set_width: ?*const fn (ptr: *anyopaque, width: u32) void = null,
     };
+
+    pub fn setWidth(p: Pass, width: u32) void {
+        if (p.vtable.set_width) |f| f(p.ptr, width);
+    }
 
     pub fn ingest(p: Pass, slot: u32, start: u64, taps: Taps, rows: []const u32) !void {
         return p.vtable.ingest(p.ptr, slot, start, taps, rows);

@@ -689,3 +689,17 @@ change those terms. The 37B tests read only user-supplied local config and heade
 [inferencerlabs/GLM-5.3-MTP-MLX](https://huggingface.co/inferencerlabs/GLM-5.3-MTP-MLX) at revision
 `f1187efee8cf60319a7d782c3488cfd96017c5ce`. TensorFold ships no file of either checkpoint; both keep their own
 GLM-5.3 License, which users accept when they obtain them.
+
+## jayleaton's DeepSeek-V4.1 prompt kernels
+
+`zig/kernels/cuda/exl3_block/pfdense_fp8.cuh`, `pfdense_fp8_dec.cuh`, `rot_quant_fast.cuh` and `pfdense_swiglu_rot.cuh`
+(`TF_DSV41_PF_DENSE_JOIN`) are from
+[jayleaton/deepseek-v41-tensorfold-spark](https://github.com/jayleaton/deepseek-v41-tensorfold-spark), Copyright 2026 Jay Leaton,
+under the Apache License 2.0, as patches 0073, 0074, 0133 and later of its series carry them. `pfdense_fp8.cuh` is there adapted from
+[MiaAI-Lab's two-Spark recipe](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks), patches 0026 and 0032, Apache
+License 2.0, Copyright 2026 MiaAI-Lab. Changed here: without the 16-bit sums, the single rotation, the 16-bit SwiGLU inputs and the
+widths and row lengths this engine does not give them; each file says so at its head.
+
+`zig/kernels/cuda/deepseek_v41/attn_pf.cuh` (`TF_DSV41_ATTN_PF_CUDA`, `TF_DSV41_ATTN_PF_X8`) follows patches 0082 and 0130 of the same
+series, under the same licence. Changed here: the order in which the tensor cores take their operands, and the rotation of the output,
+which stays in the registers that hold the sums.

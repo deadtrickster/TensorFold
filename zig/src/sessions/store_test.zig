@@ -577,3 +577,74 @@ test "find names its miss: a hit under a kept entry that holds the whole prompt 
     try testing.expectEqual(@as(u64, 300), (try r.store.find(1, a[0..305])).?.pos);
     try testing.expect(last.reason == .ends_inside and last.shared == 305 and last.resumed == 300);
 }
+
+/// Saves `ids` as a state of `kind` from slot s, whose pages the entry then holds.
+fn state(gpa: std.mem.Allocator, r: *Rank, s: *Slot, chat: u32, ids: []const i32, kind: u32) !u32 {
+    const from: u32 = @intCast(s.len / page);
+    try s.ensure(ids.len);
+    r.write(s, chat, from);
+    return (try r.store.save(s, try HostBounded.make(gpa, chat, ids.len), ids, 1, kind)).?;
+}
+
+test "a changed prompt resumes inside a longer entry, at the page where they part: RAM pages shared, NVMe ones cut" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(gpa, &tmp, "inside");
+    defer gpa.free(root);
+    var r: Rank = undefined;
+    try r.init(gpa, root, 1, 0, .{});
+    defer r.deinit();
+    const s = try r.pool.newSlot(64 * page);
+    const s2 = try r.pool.newSlot(64 * page);
+    const a = try chatIds(gpa, 1, 40 * page);
+    defer gpa.free(a);
+    const id = try state(gpa, &r, s, 1, a[0 .. 30 * page + 16], 1);
+    _ = try s.releaseAll();
+    // the client changed something in page 20; nothing was kept before it
+    const b = try gpa.dupe(i32, a[0 .. 32 * page]);
+    defer gpa.free(b);
+    for (b[20 * page + 10 ..]) |*t| t.* += 50_000;
+    try testing.expect(try r.store.find(1, b) == null);
+    const hit = (try r.store.findInside(1, b, b.len - 1, 4 * page)).?;
+    try testing.expect(hit.id == id and hit.ram and hit.pos == 20 * page);
+    // too little to gain, a lower end (an image row), another tag, nothing shared
+    try testing.expect(try r.store.findInside(1, b, b.len - 1, 20 * page + 1) == null);
+    try testing.expectEqual(@as(u64, 10 * page), (try r.store.findInside(1, b, 10 * page + 3, page)).?.pos);
+    try testing.expect(try r.store.findInside(2, b, b.len - 1, 0) == null);
+    try testing.expect(try r.store.findInside(1, b[21 * page ..], page, 0) == null);
+    try testing.expect(try r.store.sharesPages(id, b[0 .. 20 * page]));
+    try testing.expect(!try r.store.sharesPages(id, b[0 .. 21 * page]));
+    try testing.expect(!try r.store.sharesPages(id, a[0 .. 32 * page]));
+    // the pages are the entry's own; what the slot writes past them leaves the entry as it was
+    try testing.expectError(error.BadLength, r.store.adoptRam(id, s, 20 * page + 10));
+    try testing.expectError(error.BadLength, r.store.adoptRam(id, s, 31 * page));
+    try r.store.adoptRam(id, s, hit.pos);
+    try testing.expectEqualSlices(u32, r.store.entry(id).extra.pages[0..20], s.mapped());
+    try r.check(s, 1, hit.pos);
+    try s.ensure(b.len);
+    r.write(s, 2, 20);
+    const b0 = try r.store.restoreRam(id, s2);
+    try testing.expectEqual(@as(u64, 3000), b0.vtable.nbytes(b0.ptr));
+    try r.check(s2, 1, 30 * page + 16);
+    _ = try s2.releaseAll();
+    // the new branch saves beside it: both are found whole again
+    const branch = (try r.store.save(s, try HostBounded.make(gpa, 2, b.len - 1), b[0 .. b.len - 1], 1, 1)).?;
+    try testing.expectEqual(branch, (try r.store.find(1, b)).?.id);
+    try testing.expectEqual(id, (try r.store.find(1, a[0 .. 31 * page])).?.id);
+    _ = try s.releaseAll();
+    try r.store.drop(branch);
+    // out of RAM: only when the prompt's own pages could hold the entry, which comes back whole and is cut
+    _ = try r.store.settle((try r.store.beginPark(id)).?);
+    try testing.expect(!r.store.entry(id).ram);
+    try testing.expect(try r.store.findInside(1, b[0 .. 25 * page], 25 * page - 1, 4 * page) == null);
+    const cold = (try r.store.findInside(1, b, b.len - 1, 4 * page)).?;
+    try testing.expect(cold.id == id and !cold.ram and cold.pos == 20 * page);
+    try testing.expectError(error.NotInRam, r.store.adoptRam(id, s, cold.pos));
+    var got = (try r.store.settle(try r.store.beginRestore(id, s))).?;
+    defer got.deinit(gpa);
+    _ = try s.truncate(cold.pos);
+    try testing.expectEqual(@as(usize, 20), s.mapped().len);
+    try r.check(s, 1, cold.pos);
+    _ = try s.releaseAll();
+}

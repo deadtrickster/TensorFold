@@ -11,6 +11,7 @@ const moe = @import("block_moe.zig");
 const longpf = @import("longpf.zig");
 const gm2pf = @import("gm2pf.zig");
 const ced = @import("ced.zig");
+const mhc_split = @import("mhc_split.zig");
 const Config = config.Config;
 pub const E = block.Emitter;
 const Arg = calls.Arg;
@@ -70,10 +71,14 @@ pub const Seg = struct {
     short: bool = false,
     /// CED replay's passes (`emitReplay`, ced.zig); `.whole`: a full segment
     part: Part = .whole,
+    like: i64 = 0, // TF_DSV41_SHORT_JOIN: the emitter's `like` over the whole run (`enter` and `leave` set it)
     multi: ?[]const Span = null, // a multi-segment run: core and compressor a segment at a time (glue "pf_seg")
     sent_attn: bool = false, // TF_DSV41_PF_OVERLAP: the partial already went out in pieces; no whole exchange
     sent_moe: bool = false,
     pend: i64 = 0, // TF_DSV41_PF_OVERLAP_SITE: the last exchange's k side pieces (marks 1..k); 0: none pending
+    mhc_cut: ?mhc_split.Cut = null, // TF_DSV41_MHC_PF_SPLIT: this segment's cut; the first sites still mix every row
+    routed: bool = false, // TF_DSV41_ROUTER_OWN: the site before this layer's experts has their picks already
+    mhc_active: bool = false, // from the first half-size exchange on: the streams hold this rank's rows alone
 
     // -- TF_DSV41_PF_OVERLAP: the exchanges in row pieces, overlapped with their producers' next piece -------------
 
@@ -81,7 +86,7 @@ pub const Seg = struct {
     pub fn pieces(s: *const Seg) i64 {
         const e = s.e;
         const k = e.o.pf_overlap;
-        if (k < 2 or s.short or !e.o.branches or e.o.pf_tbo or e.o.world != 2 or e.n < k * overlap_min) return 1;
+        if (k < 2 or s.short or !e.o.branches or e.o.pf_tbo or e.o.world != 2 or e.kind() < k * overlap_min) return 1;
         return k;
     }
 
@@ -123,8 +128,9 @@ pub const Seg = struct {
         if (e.o.format == .release_fp8) return @import("release_dense.zig").matmul(e, w, x, k, n, y.role, y.dt, y.stride, y.offset);
         const m = e.n;
         // a float projection: one `_plain` launch over the segment's rows, into the same columns of `y`
-        if (e.w.plain(w)) return e.plain(.{ .w = w, .x = x, .k = @intCast(k), .n = @intCast(n), .y = try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset) });
+        if (e.w.plain(w)) return s.plain(w, x, k, n, try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset));
         const k2: i64 = try e.w.k2(w);
+        if (s.copied(w, @intCast(k2))) return e.ext("tf_dsv41_pfplain_v1.gemm", &([_]Arg{x} ++ try s.copy(w, k, n, y)));
         const tw = 4 * k2;
         const nb = @divExact(n, 128);
         if (e.o.pfd) |p| if (PfDense.eligible(k, n, @intCast(k2), form == .lanes)) return s.fused(p, w, form, x, k, n, y);
@@ -186,18 +192,32 @@ pub const Seg = struct {
         }
     }
 
-    /// TF_DSV41_PF_DENSE=fused: rot_in into the workspace, then one fused GEMM over the whole layer (no column blocks).
-    fn fused(s: *Seg, p: *const PfDense, w: []const u8, form: Form, x: Arg, k: i64, n: i64, y: Out) !void {
+    /// A float projection's launch: the library's, whose kernel follows the shape, so a run of short prompts has one a piece.
+    pub fn plain(s: *Seg, w: []const u8, x: Arg, k: i64, n: i64, y: Arg) !void {
         const e = s.e;
-        const m = e.n;
-        const k2: u32 = try e.w.k2(w);
+        if (e.like == 0) return e.plain(.{ .w = w, .x = x, .k = @intCast(k), .n = @intCast(n), .y = y });
+        const total = e.n;
+        defer e.n = total;
+        for (s.multi.?) |sp| {
+            e.n = sp.n;
+            try e.plain(.{ .w = w, .x = try rowsAt(e, x, sp), .k = @intCast(k), .n = @intCast(n), .y = try rowsAt(e, y, sp) });
+        }
+    }
+
+    /// A piece's rows of a run's [rows, columns] tensor, whatever its row's stride.
+    pub fn rowsAt(e: *E, x: Arg, sp: Span) !Arg {
+        const t = x.t;
+        return e.view(t.role, t.dt, &.{ sp.n, t.shape[1] }, t.stride, t.offset + sp.row0 * t.stride[0] * size(t.dt));
+    }
+
+    /// A layer's words as the fused GEMM reads them, with the strides between its k tiles and its 128-column blocks.
+    fn wordsOf(s: *Seg, w: []const u8, form: Form, k: i64, n: i64, k2: u32) !struct { Arg, i64, i64 } {
+        const e = s.e;
         const tw: i64 = 4 * @as(i64, k2);
         const nb = @divExact(n, 128);
         const blk_words = @divExact(k, 16) * 8 * tw;
-        const xh = try e.buf("s.pf.xh", .{}, .f16, &.{ m, k });
-        try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{k}), xh });
         const st = dense.strides(@intCast(k), k2);
-        const words: Arg, const sk: i64, const snb: i64 = switch (form) {
+        return switch (form) {
             .lanes => .{ try e.view(.{ .buf = try e.fmt("s.{s}.lanes", .{w}) }, .i32, &.{ nb, @divExact(k, 16), 8, tw }, &.{ blk_words, 8 * tw, tw, 1 }, 0), st[0], st[1] },
             .strips => .{ if (n == 128)
                 try e.view(.{ .weight = try e.fmt("{s}.trellis", .{w}) }, .i32, &.{ 1, @divExact(k, 16), 8, tw }, &.{ 8 * tw, 8 * tw, tw, 1 }, 0)
@@ -205,20 +225,131 @@ pub const Seg = struct {
                 try e.view(.{ .buf = try e.fmt("s.{s}.T", .{w}) }, .i32, &.{ nb, @divExact(k, 16), 8, tw }, &.{ blk_words, 8 * tw, tw, 1 }, 0), st[0], st[1] },
             .stored => .{ try e.view(.{ .weight = try e.fmt("{s}.trellis", .{w}) }, .i32, &.{ @divExact(k, 16), @divExact(n, 16), tw }, &.{ @divExact(n, 16) * tw, tw, 1 }, 0), @divExact(n, 16) * tw, 8 * tw },
         };
-        const c = p.pick(@intCast(k), @intCast(n), k2, @intCast(m));
-        try e.ext("tf_dsv41_pfdense_v1.gemm", &.{
-            xh,                                                                words,
-            .{ .i = sk },                                                      .{ .i = snb },
-            try e.weight("{s}.svh", .{w}, .f16, &.{n}),                        .none,
-            try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset), .{ .i = k2 },
-            .{ .b = form == .lanes },                                          .{ .i = c[0] },
+    }
+
+    /// TF_DSV41_PF_DENSE=fused: rot_in into the workspace, then one fused GEMM over the whole layer (no column blocks).
+    fn fused(s: *Seg, p: *const PfDense, w: []const u8, form: Form, x: Arg, k: i64, n: i64, y: Out) !void {
+        const e = s.e;
+        const m = e.n;
+        const k2: u32 = try e.w.k2(w);
+        const xh = try e.buf("s.pf.xh", .{}, .f16, &.{ m, k });
+        const suh = try e.weight("{s}.suh", .{w}, .f16, &.{k});
+        const fuse_rot_fp8 = dk.ops.pfd.fp8Slot(k2) != null and e.kind() >= 128 and @rem(k, 128) == 0 and k <= 16384 and @rem(n, 128) == 0;
+        if (!fuse_rot_fp8) try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, suh, xh });
+        const words, const sk, const snb = try s.wordsOf(w, form, k, n, k2);
+        const c = p.pick(@intCast(k), @intCast(n), k2, @intCast(m)); // the tile, the same bits at each: the launch's own rows
+        if (fuse_rot_fp8) {
+            try e.ext("tf_dsv41_pfdense_v1.gemm", &.{
+                xh,                                                                words,
+                .{ .i = sk },                                                      .{ .i = snb },
+                try e.weight("{s}.svh", .{w}, .f16, &.{n}),                        .none,
+                try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset), .{ .i = k2 },
+                .{ .b = form == .lanes },                                          .{ .i = c[0] },
+                .{ .i = c[1] },                                                    x,
+                suh,
+            });
+        } else {
+            // short prompts read together: rows that are 16 bits alone stay so in a launch of 128 rows and more
+            try e.ext(if (e.kind() < 128 and m >= 128) "tf_dsv41_pfdense_v1.gemm16" else "tf_dsv41_pfdense_v1.gemm", &.{
+                xh,                                                                words,
+                .{ .i = sk },                                                      .{ .i = snb },
+                try e.weight("{s}.svh", .{w}, .f16, &.{n}),                        .none,
+                try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset), .{ .i = k2 },
+                .{ .b = form == .lanes },                                          .{ .i = c[0] },
+                .{ .i = c[1] },
+            });
+        }
+    }
+
+    /// TF_DSV41_ATTN_PF_X8: `fused`'s product of rows that are rotated and in 8 bits already (`x8` [m, k], their scales `xsc` [m]).
+    pub fn rotatedMul(s: *Seg, w: []const u8, x8: Arg, xsc: Arg, k: i64, n: i64, y: Out) !void {
+        const e = s.e;
+        const k2: u32 = try e.w.k2(w);
+        const words, const sk, const snb = try s.wordsOf(w, .lanes, k, n, k2);
+        const c = e.o.pfd.?.pick(@intCast(k), @intCast(n), k2, @intCast(e.n));
+        try e.ext("tf_dsv41_pfdense_v1.gemm_x8", &.{
+            x8,
+            xsc,
+            words,
+            .{ .i = sk },
+            .{ .i = snb },
+            try e.weight("{s}.svh", .{w}, .f16, &.{n}),
+            try e.view(y.role, y.dt, &.{ e.n, n }, &.{ y.stride, 1 }, y.offset),
+            .{ .i = k2 },
+            .{ .b = true },
+            .{ .i = c[0] },
             .{ .i = c[1] },
         });
     }
 
+    /// Whether this segment's rows go through `w`'s plain 8-bit copy (TF_DSV41_PF_DENSE_PLAIN).
+    pub fn copied(s: *const Seg, w: []const u8, k2: u32) bool {
+        const e = s.e;
+        return e.o.pfd != null and e.kind() >= dk.pfplain.min_rows and @import("pfplain.zig").held(e.o.pfd_plain, e.cfg, w, k2);
+    }
+
+    /// A copy, its columns' scales, and the product's place.
+    fn copy(s: *Seg, w: []const u8, k: i64, n: i64, y: Out) ![3]Arg {
+        const e = s.e;
+        return .{
+            try e.weight("{s}.p8", .{w}, .u8, &.{ @divExact(n, 128), @divExact(k, 16), 2048 }),
+            try e.weight("{s}.p8cs", .{w}, .f32, &.{n}),
+            try e.view(y.role, y.dt, &.{ e.n, n }, &.{ y.stride, 1 }, y.offset),
+        };
+    }
+
+    /// TF_DSV41_PF_DENSE_JOIN: whether these products of the segment's rows go through the joined launches (kernels_pfd_join.zig).
+    /// A product with a plain 8-bit copy (TF_DSV41_PF_DENSE_PLAIN) never does: it goes to its copy.
+    pub fn joins(s: *const Seg, k: i64, ws: []const struct { []const u8, i64 }) !bool {
+        const e = s.e;
+        if (!e.o.pfd_join or e.o.pfd == null or e.o.format == .release_fp8) return false;
+        for (ws) |w| if (e.w.plain(w[0]) or !dk.pfd_join.takes(k, w[1], try e.w.k2(w[0]), e.kind()) or s.copied(w[0], try e.w.k2(w[0]))) return false;
+        return true;
+    }
+
+    /// One product of a joined call: words (their last extent, 4 K2, tells the width), strides, svh, out, lanes, cfg, group, suh.
+    fn product(s: *Seg, w: []const u8, form: Form, k: i64, n: i64, y: Arg) ![9]Arg {
+        const e = s.e;
+        const k2: u32 = try e.w.k2(w);
+        const words, const sk, const snb = try s.wordsOf(w, form, k, n, k2);
+        const c = e.o.pfd.?.pick(@intCast(k), @intCast(n), k2, @intCast(e.n));
+        return .{
+            words,                    .{ .i = sk },   .{ .i = snb },  try e.weight("{s}.svh", .{w}, .f16, &.{n}), y,
+            .{ .b = form == .lanes }, .{ .i = c[0] }, .{ .i = c[1] }, try e.weight("{s}.suh", .{w}, .f16, &.{k}),
+        };
+    }
+
+    /// The shared expert's silu(min(g, limit)) * clamp(u, +-limit) into `act`, and w2 of it into `y`.
+    pub fn swigluProj(s: *Seg, g: Arg, u: Arg, act: Arg, limit: f64, w: []const u8, k: i64, n: i64, y: Arg) !void {
+        const e = s.e;
+        if (!try s.joins(k, &.{.{ w, n }})) {
+            try e.glue("swiglu", &.{ g, u, act, .{ .f = limit } });
+            return s.proj(w, .stored, act, k, n, y);
+        }
+        try e.ext("tf_dsv41_pfdense_v1.swiglu_gemm", &([4]Arg{ g, u, act, .{ .f = limit } } ++ try s.product(w, .stored, k, n, y)));
+    }
+
     /// A projection into a whole contiguous buffer.
     pub fn proj(s: *Seg, w: []const u8, form: Form, x: Arg, k: i64, n: i64, y: Arg) !void {
-        return s.matmul(w, form, x, k, n, .{ .role = y.t.role, .dt = y.t.dt, .stride = n, .offset = y.t.offset });
+        return s.matmul(w, form, x, k, n, whole(y, n));
+    }
+
+    fn whole(y: Arg, n: i64) Out {
+        return .{ .role = y.t.role, .dt = y.t.dt, .stride = n, .offset = y.t.offset };
+    }
+
+    /// Two projections of the same rows: where both have a plain 8-bit copy, the rows are brought to 8 bits once; else, with
+    /// TF_DSV41_PF_DENSE_JOIN and neither copied, both rotations are one launch; else one by one.
+    pub fn projPair(s: *Seg, form: Form, x: Arg, k: i64, w1: []const u8, n1: i64, y1: Arg, w2: []const u8, n2: i64, y2: Arg) !void {
+        const e = s.e;
+        if (e.o.pfd_plain != .off and s.copied(w1, try e.w.k2(w1)) and s.copied(w2, try e.w.k2(w2)))
+            return e.ext("tf_dsv41_pfplain_v1.pair", &([_]Arg{x} ++ try s.copy(w1, k, n1, whole(y1, n1)) ++ try s.copy(w2, k, n2, whole(y2, n2))));
+        if (try s.joins(k, &.{ .{ w1, n1 }, .{ w2, n2 } })) {
+            const xh = try e.buf("s.pf.xh", .{}, .f16, &.{ e.n, k });
+            return e.ext("tf_dsv41_pfdense_v1.pair", &([2]Arg{ x, xh } ++ try s.product(w1, form, k, n1, y1) ++ try s.product(w2, form, k, n2, y2)));
+        }
+        try s.proj(w1, form, x, k, n1, y1);
+        try s.proj(w2, form, x, k, n2, y2);
     }
 
     pub const coefs = block_prefill_mhc.coefs;
@@ -244,6 +375,7 @@ pub const Seg = struct {
     pub const compProj = block_prefill_attn.compProj;
     pub const encoderEnd = block_prefill_attn.encoderEnd;
     pub const attention = block_prefill_attn.attention;
+    pub const ownCut = block_prefill_attn.ownCut;
     pub const core = block_prefill_attn.core;
 
     /// A multi-segment run's segment `j`: the emitter at its rows and position, the glue on its slot (pf_seg).
@@ -253,9 +385,18 @@ pub const Seg = struct {
         e.cnt0 = sp.cnt0;
         e.n = sp.n;
         e.start = sp.start;
+        e.like = 0; // the piece's own steps, at its own rows
         s.setRing();
         // the decoder replay: every row's window from the segment's first row (replay.finish's ctx.lo)
         try e.glue("pf_seg", &.{ .{ .i = @intCast(j) }, try pos(e), try e.buf("w.pos64", .{}, .i64, &.{sp.n}), try e.buf("w.lo", .{}, .i32, &.{sp.n}), .{ .b = s.part == .decoder } });
+    }
+
+    /// Every piece's positions for the rope over the run's rows; `w.pos` and `w.lo` are written on the way, a piece at a time.
+    fn runPositions(s: *Seg, n: i64) !void {
+        const e = s.e;
+        var longest: i64 = 0;
+        for (s.multi.?) |sp| longest = @max(longest, sp.n);
+        try e.glue("mpositions", &.{ try e.buf("w.mpos64", .{}, .i64, &.{n}), try pos(e), try e.buf("w.lo", .{}, .i32, &.{longest}) });
     }
 
     /// Back at the whole run (`total` rows from its first segment's start): the glue's state the run's again.
@@ -266,6 +407,7 @@ pub const Seg = struct {
         e.cnt0 = 0;
         e.n = total;
         e.start = first.start;
+        e.like = s.like;
         s.setRing();
         try e.glue("pf_seg", &.{.{ .i = -1 }});
     }
@@ -297,7 +439,7 @@ pub const Seg = struct {
         const D: i64 = e.cfg.hidden;
         if (s.part == .decoder and s.multi != null) {
             // several slots' decoder replays: every segment's positions, then each one's entering rows from its stash
-            try e.glue("mpositions", &.{try e.buf("w.mpos64", .{}, .i64, &.{n})});
+            try s.runPositions(n);
             for (s.multi.?, 0..) |sp, j| {
                 try s.enter(sp, j);
                 try e.glue("ced_load", &try stashArgs(e));
@@ -310,12 +452,29 @@ pub const Seg = struct {
             try e.glue("ced_load", &st);
         } else if (s.multi != null) {
             // every segment's positions (rope over the run's rows); each segment's own at its CSA2 steps (pf_seg)
-            try e.glue("mpositions", &.{try e.buf("w.mpos64", .{}, .i64, &.{n})});
+            try s.runPositions(n);
             try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
         } else {
             try e.glue("positions", &.{ try pos(e), try e.buf("w.pos64", .{}, .i64, &.{n}), try e.buf("w.lo", .{}, .i32, &.{n}) });
             try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
         }
+        // what a prompt's lower layers leave is all the upper layers' pass reads, so its streams tell of them too
+        const traced = e.o.trace and !(e.o.trace_upper and (s.part == .encoder or s.part == .rewind));
+        if (mhc_split.engages(
+            e.o.mhc_pf_split,
+            e.o.world,
+            s.part == .encoder or s.part == .whole,
+            s.multi != null,
+            s.short,
+            n,
+            e.o.pf_overlap,
+            e.o.pf_tbo,
+            traced,
+            e.o.front_stage,
+            mhc_split.hasTargetTap(layers, e.cfg.dspark_targets.items(), e.o.taps),
+            e.cfg.hidden,
+            e.cfg.hc_mult,
+        )) s.mhc_cut = mhc_split.Cut.of(n);
         for (layers, 0..) |L, i| {
             if (i > 0) e.begin = .layer;
             // TF_DSV41_PF_TBO: a layer's attention part starts here (the first's at the program's first call)
@@ -330,19 +489,26 @@ pub const Seg = struct {
                 try s.site(L, "hc_attn", if (i == 0) .site1 else .site2);
             } else try s.site(L, "hc_attn", .boundary);
             // CED's encoder pass stops at the decoder's first layer once its site and compressor ran (`upto`)
-            if (s.part == .encoder and i + 1 == layers.len) return s.encoderEnd(L);
+            if ((s.part == .encoder or s.part == .rewind) and i + 1 == layers.len) return s.encoderEnd(L);
             try s.attention(L);
             if (s.short) try e.prefetchF(L);
             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
-            if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
+            if (s.mhc_cut) |cut| {
+                s.mhc_active = true;
+                try block_prefill_mhc.mhcSwap(e, try e.buf("L.part", .{}, .bf16, &.{ n, D }), cut, !block_prefill_mhc.fusedOk(e, cut.h0));
+            } else if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
             s.sent_attn = false;
             if (e.marks) |m| try m.append(e.a, e.out.items.len); // its MoE part
             try s.site(L, "hc_ffn", .boundary);
             try s.moeBlock(L);
-            if (s.short and i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
-            if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
+            if (s.short and i + 1 < layers.len and !(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchX(layers[i + 1]);
+            if (s.mhc_cut) |cut| {
+                // `final` reads the pair packed: its post stays with the Triton kernel
+                const pack = (i + 1 == layers.len and head) or !block_prefill_mhc.fusedOk(e, cut.h0);
+                try block_prefill_mhc.mhcSwap(e, try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), cut, pack);
+            } else if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
             s.sent_moe = false;
-            if (e.o.trace) {
+            if (traced) {
                 const y = try e.buf("w.trace", .{}, .bf16, &.{ n, 4 * D });
                 try s.postOnly(y);
                 try e.glue("trace", &.{ y, .{ .i = L } });
@@ -397,11 +563,16 @@ fn stageRows(e: *const E) i64 {
 
 pub const emitMulti = block_prefill_emit.emitMulti;
 pub const planRuns = block_prefill_emit.planRuns;
+pub const planShort = block_prefill_emit.planShort;
+pub const planUnsplit = block_prefill_emit.planUnsplit;
+pub const splitText = block_prefill_emit.splitText;
 
-/// A prefill program's part: a whole segment, or one of CED replay's passes (ced.zig).
-pub const Part = enum { whole, encoder, decoder };
+/// A prefill program's part: a whole segment, or one of CED replay's passes (ced.zig). `.rewind`: the encoder pass over
+/// rows whose pool rows are stored already (ced.rewindRows): they are read, never written, as other entries share them.
+pub const Part = enum { whole, encoder, decoder, rewind };
 
 pub const emitReplay = block_prefill_emit.emitReplay;
+pub const emitDecoderHead = block_prefill_emit.emitDecoderHead;
 pub const emitPrefill = block_prefill_emit.emitPrefill;
 pub const tbo_min = block_prefill_emit.tbo_min;
 pub const own_scratch = block_prefill_emit.own_scratch;

@@ -23,6 +23,10 @@ pub const Rounds = struct {
         pub fn step(h: *LaneHost) bool {
             return round(h, h.rounds.?);
         }
+        /// What the loop does before a round: requests whose clients left end.
+        pub fn cancels(h: *LaneHost) void {
+            ends.takeCancels(h);
+        }
         /// Ends every request a stepped host still holds (a family's test has no engine thread to stop).
         pub fn close(h: *LaneHost) void {
             ends.closeAll(h);
@@ -33,7 +37,9 @@ pub const Rounds = struct {
     pub const Wait = @import("wait_reason.zig").Wait;
     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
+    /// `scored`: every prompt row's logits are asked for (`prompt_logprobs`), so nothing kept shortens its pass.
+    /// `images` and `cache_key`: the request's (an image prompt's session identity, as its stream's target sees it).
+    pub const Ask = struct { key: usize, prompt: []const u32, images: []const api.Image = &.{}, cache_key: []const u32 = &.{}, scored: bool = false, max_tokens: u32, submitted_s: f64 };
 
     pub const VTable = struct {
         /// An admission pass starts (a lane is free and requests wait).
@@ -51,13 +57,23 @@ pub const Rounds = struct {
         left: *const fn (ctx: *anyopaque, key: usize) void,
         /// After the round: the pieces' seconds and the decode round's (finals included).
         after: *const fn (ctx: *anyopaque, piece_s: f64, decode_s: f64) void,
+        /// Wait for the backend's stream to finish the round's pieces when decoders are active (null: none),
+        /// so `piece_s` includes the GPU work that `step` would otherwise wait for.
+        sync: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        /// Around the round's pieces while a stream writes: the family may stop a piece between its layers for writing
+        /// rounds, and accounts them and the slices before them itself; null after the pieces. `after` gets the rest.
+        turns: ?*const fn (ctx: *anyopaque, t: ?Turns) void = null,
+        /// The last request left and none waits: no round comes until the next request (null: nothing to do). Once, on the engine thread.
+        rest: ?*const fn (ctx: *anyopaque) void = null,
     };
+    pub const Turns = @import("lane_turns.zig").Turns;
 };
 
 /// Makes and frees a request's copy proposer (`prompt` and `eos` outlive it).
 pub const Proposers = struct {
     ctx: *anyopaque,
     make: *const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer,
+    make_with_prediction: ?*const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, prediction: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer = null,
     free: *const fn (ctx: *anyopaque, p: lanes.proposer.Proposer) void,
 };
 
@@ -79,7 +95,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
             const job = h.queued.items[i];
             var why: []const u8 = "";
-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
+            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .images = job.request.images, .cache_key = job.request.cache_key, .scored = job.request.prompt_logprobs != null, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
             switch (v) {
                 .admit => {
                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
@@ -113,6 +129,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         const why: Rounds.Wait = if (h.stale.load(.acquire)) .engine_unavailable else if (pressure.holds(h)) .memory_pressure else .engine_busy;
         for (h.queued.items) |job| job.wait_reason = why;
     }
+    const told = h.queued.items.len;
     h.unlock();
     for (refused.items) |x| h.finish(x.job, .failed, x.why);
     rd.vtable.admitted(rd.ctx) catch |e| {
@@ -138,10 +155,14 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         return true;
     };
     const t0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+    var writers: @import("lane_turns.zig").Writers = .{ .h = h, .queued = told };
+    const lend = if (h.pieces.items.len > 0 and h.core.activeCount() > 0) rd.vtable.turns else null;
+    if (lend) |f| f(rd.ctx, writers.turns());
     if (h.core.cfg.piece_runs and h.core.backend.vtable.pieces != null) {
         // bounded calls for the round's pieces; a failed batch drops each affected job once
         var list: [16]lanes.backend.Backend.Piece = undefined;
         var jobs: [16]*Job = undefined;
+        var own: [16]?anyerror = undefined;
         var at: usize = 0;
         while (at < h.pieces.items.len) {
             var n: usize = 0;
@@ -151,11 +172,22 @@ fn round(h: *LaneHost, rd: Rounds) bool {
                 did = true;
                 const job: *Job = @ptrFromInt(piece.key);
                 if (job.stream.finished) continue;
-                list[n] = .{ .stream = &job.stream, .start = piece.start, .end = piece.end, .save = piece.save };
+                own[n] = null;
+                list[n] = .{ .stream = &job.stream, .start = piece.start, .end = piece.end, .save = piece.save, .failed = &own[n] };
                 jobs[n] = job;
                 n += 1;
             }
-            if (n > 0) h.core.pieces(list[0..n]) catch |e| {
+            if (n > 0) if (h.core.pieces(list[0..n])) |_| {
+                // a piece that failed by itself: its request ends, the round's others have their rows
+                for (jobs[0..n], own[0..n], 0..) |job, x, i| if (x) |e| {
+                    const seen = for (jobs[0..i], own[0..i]) |previous, y| {
+                        if (previous == job and y != null) break true;
+                    } else false;
+                    if (seen) continue;
+                    ends.failed(h, e);
+                    dropPiece(h, job, h.words(e));
+                };
+            } else |e| {
                 ends.failed(h, e);
                 for (jobs[0..n], 0..) |job, i| {
                     const seen = for (jobs[0..i]) |previous| {
@@ -175,6 +207,17 @@ fn round(h: *LaneHost, rd: Rounds) bool {
             dropPiece(h, job, h.words(e));
         };
     }
+    if (lend) |f| f(rd.ctx, null);
+    if (writers.failed) |e| {
+        ends.failRound(h, e);
+        return true;
+    }
+    // A piece beside decoders: wait for its GPU work before t1, or the decode step would wait for it and the
+    // piece's time would count as decode_s: the fair-share debt would never build. A failure is only logged
+    // here: the decode step waits for the same stream next and fails the round.
+    if (h.pieces.items.len > 0 and h.core.activeCount() > 0) if (rd.vtable.sync) |wait| {
+        wait(rd.ctx) catch |e| std.log.warn("round sync failed: {t}", .{e});
+    };
     const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
     // Config.join_tail: a joined prompt's last token decodes in this round's window; else its own runs after
     const join = h.core.cfg.join_tail;
@@ -182,6 +225,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         did = true;
         runFinals(h);
     }
+    var stepped = false;
     if (h.core.activeCount() > 0) {
         did = true;
         const lt = @import("lane_trace.zig");
@@ -192,20 +236,30 @@ fn round(h: *LaneHost, rd: Rounds) bool {
             return true;
         };
         if (h.trace) |t| t.end(&traced);
+        stepped = true;
     }
     if (!join and h.finals.items.len > 0) {
         did = true;
+        // Flush already-decoding streams' newly sampled tokens before blocking on joiners'
+        // non-join final passes; skip keys still in `h.finals` so their jobs stay live.
+        if (stepped) deliverReady(h, h.finals.items);
         runFinals(h);
     }
     const t2 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+    deliverReady(h, &.{});
+    rd.vtable.after(rd.ctx, seconds(t1 - (writers.resumed orelse t0)), seconds(t2 - t1));
+    return did;
+}
+
+/// Flushes newly emitted tokens (and finished streams) to their sinks; skips any job in `skip` so
+/// pointers held in `h.finals` stay live until `runFinals` consumes them.
+pub fn deliverReady(h: *LaneHost, skip: []const usize) void {
     var i: usize = 0;
     while (i < h.admitted.items.len) {
         const job = h.admitted.items[i];
-        if (job.started and h.deliver(job)) continue; // it left the list: the next job slid into slot i
+        if (job.started and std.mem.indexOfScalar(usize, skip, @intFromPtr(job)) == null and h.deliver(job)) continue; // it left the list: the next job slid into slot i
         i += 1;
     }
-    rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
-    return did;
 }
 
 /// A job whose piece failed: dropped and taken out of this round's finals (`drop` frees the job).
@@ -299,6 +353,7 @@ pub fn run(h: *LaneHost, rd: Rounds) void {
 }
 
 fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
+    var rested = true; // `rest` is told once after the last round, not at every turn of the idle wait
     while (true) {
         @import("lane_host_backlog.zig").step(h); // holds precede activity: waits are idle
         var activity = @import("lane_activity.zig").Work.enter(h);
@@ -322,6 +377,12 @@ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
             continue;
         }
         const work = h.admitted.items.len > 0 or (h.queued.items.len > 0 and h.admitted.items.len < h.info_.lanes);
+        if (!work and !rested) {
+            h.unlock();
+            rested = true;
+            if (rd.vtable.rest) |f| f(rd.ctx);
+            continue;
+        }
         if (memory and !work and @import("lane_host_memory.zig").ready(h)) {
             h.unlock();
             @import("lane_host_memory.zig").answer(h);
@@ -339,6 +400,7 @@ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
             continue;
         }
         h.unlock();
+        rested = false;
         const did = round(h, rd);
         status.noteLive(h);
         if (!did) {

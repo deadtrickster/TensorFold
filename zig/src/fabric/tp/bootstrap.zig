@@ -4,6 +4,8 @@ const log = @import("log.zig");
 const sock = @import("sock.zig");
 const Config = @import("config.zig").Config;
 const auth = @import("sys").rank_auth;
+const plan_draw = @import("plan_draw.zig");
+const planlink = @import("planlink.zig");
 
 pub const max_ranks = 64;
 /// Largest blob a rank contributes to one `allGather`.
@@ -26,6 +28,10 @@ pub const Bootstrap = struct {
     plan_fds: [max_ranks]sock.Fd = @splat(-1),
     /// Each call's limit for the peers' bytes (the connect timeout).
     timeout_ns: u64,
+    /// Rank 0 with TF_TP_PLAN_DRAW: followers open and close connections until one suits them (plan_draw.zig).
+    draws: bool = false,
+    /// the connections closed that way
+    drawn: u32 = 0,
     /// The group's key: every connection proves it before its hello, and a keyed group's bytes after it are sealed.
     secret: auth.Secret = .none,
 
@@ -45,11 +51,12 @@ pub const Bootstrap = struct {
             defer sock.close(l);
             log.info("tp bootstrap: rank 0 listens on {s}:{d} (TF_TP_LISTEN to change)", .{ at.host, cfg.link_port });
             if (at.fallback) log.warn("tp bootstrap: TF_TP_MASTER={s} is loopback on this machine, so rank 0 listens on every interface; set TF_TP_LISTEN to its link address", .{cfg.master});
+            b.draws = cfg.plan_draw;
             try b.acceptAll(l);
         } else {
             const until = b.deadline();
             for ([_]u32{ 0, 1 }) |role| {
-                const fd = try sock.connect(cfg.master, cfg.link_port, until);
+                const fd = if (role == 1 and cfg.plan_draw) try drawPlan(cfg, until) else try sock.connect(cfg.master, cfg.link_port, until);
                 if (role == 0) b.fds[0] = fd else b.plan_fds[0] = fd;
                 const session = auth.connect(fd, &b.secret, purposeOf(role), cfg.rank, cfg.world, msUntil(until)) catch |e| {
                     log.warn("tp bootstrap: rank {d} and rank 0 did not prove the group's key: {s}", .{ cfg.rank, auth.explain(e) orelse @errorName(e) });
@@ -62,6 +69,26 @@ pub const Bootstrap = struct {
             }
         }
         return b;
+    }
+
+    /// A follower's plan connection whose packets reach a CPU that spins; which CPU it got is logged at every start.
+    fn drawPlan(cfg: Config, until: u64) Error!sock.Fd {
+        const pin = cfg.plan_pin orelse return error.Protocol; // the settings refuse a draw without a pin
+        const wanted: plan_draw.Wanted = .{ .proxy = cfg.roce_cpu, .plan = switch (pin) {
+            .cpu => |c| c,
+            .auto => planlink.bestCpu(cfg.roce_cpu),
+        } };
+        var dial: plan_draw.Dial = .{ .host = cfg.master, .port = cfg.link_port, .deadline_ns = until };
+        const began = sock.nowNs();
+        // no CPU wanted (TF_TP_PLAN_PIN=auto on CPUs all alike, no RoCE proxy): one connection, as without the switch
+        const d = try plan_draw.draw(&dial, wanted, if (wanted.none()) 1 else plan_draw.max_tries, plan_draw.max_ns);
+        const ms = @as(f64, @floatFromInt(sock.nowNs() - began)) / std.time.ns_per_ms;
+        switch (d.end) {
+            .awake => log.info("[tensorfold] tp: plan link: rank {d}'s packets arrive on CPU {d}, which spins ({d} connections, {d:.0} ms)", .{ cfg.rank, d.cpu.?, d.tries, ms }),
+            .limit => log.warn("[tensorfold] tp: plan link: THE DRAW MISSED: rank {d}'s packets arrive on CPU {d}, which may sleep, up to 0.7 ms a plan on a DGX Spark; none of {d} connections in {d:.0} ms reached CPU {?d} or {?d} (TF_TP_PLAN_DRAW)", .{ cfg.rank, d.cpu.?, d.tries, ms, wanted.plan, wanted.proxy }),
+            .unknown => log.warn("[tensorfold] tp: plan link: this system does not say which CPU takes rank {d}'s packets; TF_TP_PLAN_DRAW did nothing", .{cfg.rank}),
+        }
+        return d.fd;
     }
 
     /// Rank 0 over an already listening socket (tests: an ephemeral port), with no key.
@@ -82,10 +109,16 @@ pub const Bootstrap = struct {
         // every other rank's control and plan connections, in any order
         var joined: u32 = 0;
         const until = b.deadline();
+        defer if (b.drawn > 0) log.info("tp bootstrap: {d} connections closed again by a rank that draws its plan link (TF_TP_PLAN_DRAW)", .{b.drawn});
         while (joined < 2 * (b.world - 1)) {
             const fd = try sock.accept(l, until);
             // a connection that proves no key is closed and forgotten: it cannot take a rank's place or end the group
             const proven = auth.accept(fd, &b.secret, &.{ .tp_control, .tp_plan }, msUntil(until)) catch |e| {
+                if (b.draws and e == error.RankAuthClosed) {
+                    b.drawn += 1;
+                    sock.close(fd);
+                    continue;
+                }
                 var at: [64]u8 = undefined;
                 log.warn("tp bootstrap: a connection from {s} proved no key and is ignored: {s}", .{ auth.peerText(fd, &at), auth.explain(e) orelse @errorName(e) });
                 sock.close(fd);
@@ -308,8 +341,8 @@ test "settings that differ stop every rank" {
     try std.testing.expectEqual(@as(?anyerror, error.Mismatch), err);
 }
 
-/// Rank 1 agrees on `theirs.digest()` against rank 0's `ours.digest()`; returns both ranks' results.
-fn agreeDigests(ours: Config, theirs: Config) !struct { ?anyerror, ?anyerror } {
+/// For tests: rank 1 agrees on `theirs.digest()` against rank 0's `ours.digest()` over a socket; both ranks' results.
+pub fn agreeDigests(ours: Config, theirs: Config) !struct { ?anyerror, ?anyerror } {
     const l = try testListener();
     defer sock.close(l.fd);
     const T = struct {
@@ -400,6 +433,46 @@ test "security: a connection that proves no key cannot end the group or take a r
     try std.testing.expectError(error.Closed, sock.recvExact(first, got[0..1], soon));
     try sock.recvExact(second, &got, soon);
     try std.testing.expectError(error.Closed, sock.recvExact(second, got[0..1], soon));
+}
+
+test "TF_TP_PLAN_DRAW over real sockets: a CPU nobody reaches ends after its tries, one that is reached ends the draw; the group forms" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const key = try auth.Secret.fromBytes("the group's rank secret for the tests");
+    // over loopback a connection's packets arrive on the CPU that opens it: any CPU of this machine is reached, 4095 never is
+    for ([_]bool{ false, true }) |here| {
+        const l = try testListener();
+        defer sock.close(l.fd);
+        var out: [3][32]u8 = undefined;
+        var err: ?anyerror = null;
+        var cfg: Config = .{ .world = 2, .rank = 1, .link_port = l.port, .connect_timeout_ns = 20 * std.time.ns_per_s, .secret = key, .plan_draw = true, .plan_pin = .{ .cpu = 4095 } };
+        const t = try std.Thread.spawn(.{}, testDraw, .{ &cfg, here, &out, &err });
+        var b: Bootstrap = .{ .rank = 0, .world = 2, .timeout_ns = 20 * std.time.ns_per_s, .secret = key, .draws = true };
+        defer b.close();
+        try b.acceptAll(l.fd);
+        var id: [32]u8 = undefined;
+        try b.broadcast(&@as([32]u8, @splat(0xAB)), &id);
+        var blobs: [max_ranks][]const u8 = undefined;
+        var buf: [256]u8 = undefined;
+        const all = try b.allGather(&.{0}, &buf, &blobs);
+        try b.agree("same", "settings");
+        t.join();
+        try std.testing.expectEqual(@as(?anyerror, null), err);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 1 }, all[1]);
+        try std.testing.expect(b.plan_fds[1] >= 0);
+        if (here) try std.testing.expectEqual(@as(u32, 0), b.drawn) else try std.testing.expectEqual(plan_draw.max_tries - 1, b.drawn);
+    }
+}
+
+fn testDraw(cfg: *Config, here: bool, out: *[3][32]u8, err: *?anyerror) void {
+    if (here) {
+        const cpu = planlink.bestCpu(null) orelse 0;
+        planlink.pinTo(cpu) catch |e| {
+            err.* = e;
+            return;
+        };
+        cfg.plan_pin = .{ .cpu = cpu };
+    }
+    testRank(cfg.*, out, err);
 }
 
 test "security: a rank with another key or with none joins no keyed group" {

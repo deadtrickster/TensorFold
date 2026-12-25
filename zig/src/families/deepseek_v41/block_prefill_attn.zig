@@ -1,7 +1,10 @@
 //! A prefill segment's attention: rope, the KV stores, the compressor, CSA2's core over the selected blocks.
 
+const dk = @import("dsv41_kernels");
 const calls = @import("block_calls.zig");
+const moe = @import("block_moe.zig");
 const prefill = @import("block_prefill.zig");
+const mhc_split = @import("mhc_split.zig");
 const E = prefill.E;
 const Arg = calls.Arg;
 const bmq = prefill.bmq;
@@ -150,9 +153,17 @@ pub fn compProj(s: *Seg, L: u32) !Arg {
 pub fn encoderEnd(s: *Seg, L: u32) !void {
     const e = s.e;
     if (e.cfg.mode(L) != .full) return error.Unsupported;
+    if (s.part == .rewind) {
+        // its pool rows are stored: the stash alone
+        if (s.multi != null) return error.Unsupported;
+        moe.awaitCoefs(e);
+        return e.glue("ced_stash", &try stashArgs(e));
+    }
     const p = try s.compProj(L);
     const segs = s.multi orelse {
         try s.compress(L, p);
+        moe.awaitCoefs(e);
+        if (s.mhc_active) if (s.mhc_cut) |cut| try @import("block_prefill_mhc.zig").syncTail(e, cut);
         return e.glue("ced_stash", &try stashArgs(e));
     };
     // blocks.compress_rows: the projection over every row, then each segment's compressor and stash (replay.encode)
@@ -160,9 +171,36 @@ pub fn encoderEnd(s: *Seg, L: u32) !void {
     for (segs, 0..) |sp, j| {
         try s.enter(sp, j);
         try s.compress(L, try rowsOf(e, p, .f32, e.row0, e.n, p.t.stride[0]));
+        moe.awaitCoefs(e);
         try e.glue("ced_stash", &try stashArgs(e));
     }
     try s.leave(total);
+}
+
+/// TF_DSV41_PF_ATTN_OWN: the cut whose own rows layer L's attention projects where the site left them ("L.mhc.out_s"),
+/// so the site gathers no "w.out"; null: every row. A KV or index source keeps every row: its compressor and head
+/// weights read the input too, the head weights through cuBLASLt (its kernel follows the shape), and CED stashes it.
+pub fn ownCut(s: *const Seg, L: u32) ?mhc_split.Cut {
+    if (!s.e.o.pf_attn_own or !s.mhc_active) return null;
+    return switch (s.e.cfg.mode(L)) {
+        .swa, .reuse => s.mhc_cut,
+        .full, .reindex => null,
+    };
+}
+
+/// Where one of the two input projections lands: `role` itself, or with a cut this rank's rows of "<role>.own".
+fn ownPart(e: *E, cut: ?mhc_split.Cut, comptime role: []const u8, cols: i64) !Arg {
+    const c = cut orelse return e.buf(role, .{}, .bf16, &.{ e.n, cols });
+    return rowsOf(e, try e.buf(role ++ ".own", .{}, .bf16, &.{ c.big(), cols }), .bf16, 0, c.rows(e.o.rank), cols);
+}
+
+/// `role` over every row: with a cut, both ranks' parts gathered.
+fn ownWhole(e: *E, cut: ?mhc_split.Cut, comptime role: []const u8, cols: i64) !Arg {
+    const out = try e.buf(role, .{}, .bf16, &.{ e.n, cols });
+    const c = cut orelse return out;
+    const tmp = try @import("block_prefill_mhc.zig").landing(e, c);
+    try e.glue("own_gather", &.{ try e.buf(role ++ ".own", .{}, .bf16, &.{ c.big(), cols }), out, tmp, .{ .i = c.h0 } });
+    return out;
 }
 
 pub fn attention(s: *Seg, L: u32) !void {
@@ -174,29 +212,49 @@ pub fn attention(s: *Seg, L: u32) !void {
     const hd: i64 = e.cfg.head_dim;
     const IH: i64 = e.cfg.index_heads;
     const ID: i64 = e.cfg.index_dim;
-    const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
+    const cut = ownCut(s, L);
+    const m_in = if (cut) |c| c.rows(e.o.rank) else n;
+    const x = if (cut) |c| try rowsOf(e, try e.buf("L.mhc.out_s", .{}, .bf16, &.{ c.big(), D }), .bf16, 0, m_in, D) else try e.buf("w.out", .{}, .bf16, &.{ n, D });
     const indexer = md == .full or md == .reindex;
     // the decoder replay skips the kv source's compressor (blocks.Context.comp_done: the encoder pass stored it)
     const own_kv = md == .full and s.part != .decoder;
     // the x projections (wq_a, wkv, a KV source's compressor), each its own matmul
-    const qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
-    const kva = try e.buf("L.kva", .{}, .bf16, &.{ n, hd });
-    try s.proj(try e.fmt("L{d}.attn.wq_a", .{L}), .lanes, x, D, e.cfg.q_lora, qa);
-    try s.proj(try e.fmt("L{d}.attn.wkv", .{L}), .lanes, x, D, hd, kva);
+    const qa = try e.buf("L.qa", .{}, .bf16, &.{ m_in, e.cfg.q_lora });
+    const kva = try e.buf("L.kva", .{}, .bf16, &.{ m_in, hd });
+    {
+        e.n = m_in;
+        defer e.n = n;
+        try s.projPair(.lanes, x, D, try e.fmt("L{d}.attn.wq_a", .{L}), e.cfg.q_lora, qa, try e.fmt("L{d}.attn.wkv", .{L}), hd, kva);
+    }
     const cproj: Arg = if (own_kv) try s.compProj(L) else undefined;
-    const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
-    const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
-    try e.triton("_rms2", .{ n, 2, 1 }, &.{
+    const qn_in = try ownPart(e, cut, "L.qn", e.cfg.q_lora);
+    const kv_in = try ownPart(e, cut, "L.kv", hd);
+    // TF_DSV41_ATTN_RMS2_CUDA: attn_rms2.cuh, the same bytes, built for these two widths
+    if (e.o.attn_rms2_cuda and e.cfg.q_lora == 1280 and hd == 512) {
+        try e.ext("tf_dsv41_attn_cuda_v1.rms2", &.{
+            qa,
+            try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}),
+            qn_in,
+            .{ .f = 1.0 / @as(f64, @floatFromInt(e.cfg.q_lora)) },
+            kva,
+            try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd}),
+            kv_in,
+            .{ .f = 1.0 / @as(f64, @floatFromInt(hd)) },
+            .{ .f = E.dec(e.cfg.eps) },
+        });
+    } else try e.triton("_rms2", .{ m_in, 2, 1 }, &.{
         .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
-        .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
+        .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn_in },
         .{ .name = "oa_rs", .arg = .{ .i = e.cfg.q_lora } },                                      .{ .name = "KA", .arg = .{ .i = e.cfg.q_lora } },
         .{ .name = "inv_ka", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(e.cfg.q_lora)) } },      .{ .name = "XB", .arg = kva },
         .{ .name = "xb_rs", .arg = .{ .i = hd } },                                                .{ .name = "WB", .arg = try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd}) },
-        .{ .name = "OB", .arg = kv },                                                             .{ .name = "ob_rs", .arg = .{ .i = hd } },
+        .{ .name = "OB", .arg = kv_in },                                                          .{ .name = "ob_rs", .arg = .{ .i = hd } },
         .{ .name = "KB", .arg = .{ .i = hd } },                                                   .{ .name = "inv_kb", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(hd)) } },
         .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },                                    .{ .name = "BK", .arg = .{ .i = 512 } },
         .{ .name = "NARROW", .arg = .{ .b = true } },                                             .{ .name = "PDL", .arg = .{ .b = false } },
     });
+    const qn = try ownWhole(e, cut, "L.qn", e.cfg.q_lora);
+    const kv = try ownWhole(e, cut, "L.kv", hd);
     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
     try s.proj(try e.fmt("L{d}.attn.wq_b", .{L}), .lanes, qn, e.cfg.q_lora, H * hd, q);
     const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
@@ -206,16 +264,20 @@ pub fn attention(s: *Seg, L: u32) !void {
     try ropeAt(e, q, H, hd, positions);
     if (indexer) {
         try ropeAt(e, qi, IH, ID, positions);
-        // the head weights: `_plain`'s fp64 sums, cast to bf16 then fp32 by torch
-        const w64 = try e.buf("L.ix_w64", .{}, .f64, &.{ n, IH });
-        try e.triton("_plain", .{ n, IH, 1 }, &.{
-            .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
-            .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
-            .{ .name = "OUT", .arg = w64 },                                                    .{ .name = "K", .arg = .{ .i = D } },
-            .{ .name = "N", .arg = .{ .i = IH } },                                             .{ .name = "BK", .arg = .{ .i = 256 } },
-            .{ .name = "PDL", .arg = .{ .b = false } },                                        .{ .name = "BF16", .arg = .{ .b = false } },
+        // the head weights: cuBLASLt BF16xBF16 -> FP32 directly into L.ix_w
+        const wide = try e.buf("L.ix_w", .{}, .f32, &.{ n, IH });
+        // (its kernel follows the shape: short prompts read together have a launch each)
+        const whole = [_]prefill.Span{.{ .slot = 0, .start = 0, .n = n }};
+        for (if (e.like > 0) s.multi.? else &whole) |sp| try e.ext("tf_dsv41_plain_bf16.gemm_f32", &.{
+            if (e.like > 0) try prefill.Seg.rowsAt(e, x, sp) else x,
+            try e.weight("L{d}.attn.ix_wp", .{L}, .bf16, &.{ IH, D }),
+            if (e.like > 0) try prefill.Seg.rowsAt(e, wide, sp) else wide,
+            .{ .i = sp.n },
+            .{ .i = IH },
+            .{ .i = D },
+            .{ .i = D },
+            .{ .i = IH },
         });
-        try e.glue("ix_w", &.{ w64, try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
     }
     // the CSA2 steps a segment at a time, into the group-major core output
     const groups: i64 = try e.rankGroups();
@@ -224,7 +286,9 @@ pub fn attention(s: *Seg, L: u32) !void {
     if (pf_heads.padded(H) and @mod(pf_heads.core_heads, @divExact(H, groups)) != 0) return error.Unsupported;
     const core_q = if (pf_heads.padded(H)) try pf_heads.query(e, q, hd) else q;
     const hg = @divExact(H, groups);
-    const o = try e.buf("L.o", .{}, .bf16, &.{ groups, n, hg * hd });
+    // rotated: the core leaves wo_a's four inputs in 8 bits in the first half of L.o, the rows' scales at its end
+    const x8 = try rotated(s, L, H, groups);
+    const o = try e.buf("L.o", .{}, if (x8) .u8 else .bf16, &.{ groups, n, hg * hd });
     if (s.multi) |segs| {
         for (segs, 0..) |sp, j| {
             try s.enter(sp, j);
@@ -242,7 +306,10 @@ pub fn attention(s: *Seg, L: u32) !void {
         while (g < groups) : (g += 1) {
             var zg = z;
             zg.offset = g * ol * 2;
-            try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2), gk, ol, zg);
+            const w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g });
+            if (x8) {
+                try s.rotatedMul(w, try e.view(o.t.role, .u8, &.{ n, gk }, &.{ gk, 1 }, g * n * gk), try e.view(o.t.role, .f32, &.{n}, &.{1}, scalesAt(n, groups, gk) + g * n * 4), gk, ol, zg);
+            } else try s.matmul(w, .lanes, try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2), gk, ol, zg);
         }
         return s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol }), groups * ol, D, try e.buf("L.part", .{}, .bf16, &.{ n, D }));
     }
@@ -269,7 +336,36 @@ pub fn attention(s: *Seg, L: u32) !void {
     s.sent_attn = true;
 }
 
-/// The CSA2 steps of the current segment into rows [row0, row0 + n) of the run's group-major output `o`.
+/// TF_DSV41_ATTN_PF_CUDA: whether the core runs on attn_pf.cuh, the same bytes; split KV and other shapes stay on `_fused`.
+fn onCuda(s: *const Seg, H: i64) bool {
+    const e = s.e;
+    return e.o.attn_pf_cuda and e.cfg.head_dim == 512 and e.cfg.window == 128 and s.ring >= e.cfg.window and (s.ring & (s.ring - 1)) == 0 and
+        @mod(H, 32) == 0 and (e.o.pool == null or !e.o.pool.?.split);
+}
+
+/// TF_DSV41_ATTN_PF_X8: whether wo_a's rotation and its 8-bit rounding go into this segment's core. One segment whose products
+/// take all of its rows at once, all four groups on the 8-bit multiply; any other keeps today's launches.
+fn rotated(s: *Seg, L: u32, H: i64, groups: i64) !bool {
+    const e = s.e;
+    if (!e.o.attn_pf_x8 or !onCuda(s, H) or s.multi != null or e.row0 != 0 or s.pieces() != 1 or e.o.pfd == null or e.o.format == .release_fp8) return false;
+    var g: i64 = 0;
+    while (g < groups) : (g += 1) {
+        const w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g });
+        if (e.w.plain(w)) return false;
+        const k2: u32 = try e.w.k2(w);
+        if (!dk.attn_pf.x8.takes(e.n, H, groups, k2) or s.copied(w, k2)) return false;
+    }
+    return true;
+}
+
+/// Where the scales [groups, n] of 8-bit rows stand in "L.o": at the end of the 16-bit rows' bytes. So the role keeps the size a
+/// run with 16-bit rows needs (several chats' segments in one, short pieces), and the plan of a full segment holds for all.
+fn scalesAt(n: i64, groups: i64, gk: i64) i64 {
+    return groups * n * (gk * 2 - 4);
+}
+
+/// The CSA2 steps of the current segment into rows [row0, row0 + n) of the run's group-major output `o`; into an `o` of 8 bits
+/// (TF_DSV41_ATTN_PF_X8, `rotated`) wo_a's rotated inputs, their scales behind them (`scalesAt`).
 pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer: bool, o: Arg, total: i64) !void {
     const e = s.e;
     const n = e.n;
@@ -287,7 +383,8 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
     const ring0 = 2 * W;
     if (s.staged) try e.glue("stage_in", &.{ rows[0], rows[1], .{ .i = s.ring }, slot[0], slot[1], .{ .i = ring0 }, .{ .i = @max(0, e.start - W + 1) }, .{ .i = e.start } });
     try s.kvStore(try rowsOf(e, kv, .bf16, e.row0, n, hd), rows, 0);
-    if (own_kv) try s.compress(L, try rowsOf(e, cproj, .f32, e.row0, n, cproj.t.stride[0]));
+    // a rewind's pool rows are stored already, in pages other entries hold: it keeps the projection for the carry alone
+    if (own_kv and s.part != .rewind) try s.compress(L, try rowsOf(e, cproj, .f32, e.row0, n, cproj.t.stride[0]));
     if (indexer) try s.select(L);
     // the fused prefill core over the SWA ring and (a compressed layer) the source's pool at the latest selection
     const lo = try e.buf("w.lo", .{}, .i32, &.{n});
@@ -320,9 +417,37 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
     const sink = if (pad) try pf_heads.sink(e, real_sink) else real_sink;
     // a padded rank's 32 heads are whole groups of its width (attention() refuses others): its own lead, zeros follow
     const output = if (pad) try e.buf("L.pf.o32", .{}, .bf16, &.{ @divExact(H, hg), total, hg * hd }) else o;
-    const out_view = try e.view(output.t.role, .bf16, &.{ @divExact(H, hg), n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
-    try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
-        .{ .name = "Q", .arg = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2) },
+    const x8 = output.t.dt == .u8;
+    const out_view = try e.view(output.t.role, output.t.dt, &.{ @divExact(H, hg), n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * @as(i64, if (x8) 1 else 2));
+    const q_view = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2);
+    if (onCuda(s, H)) {
+        const args = [_]Arg{
+            q_view,
+            if (ratio > 0) cv else .none,
+            if (ratio > 0) cs else .none,
+            if (ratio > 0) tok else .none,
+            if (ratio > 0) cnt else .none,
+            rows[0],
+            rows[1],
+            lo,
+            try pos(e),
+            if (ratio > 0) fpg.pt else .none,
+            sink,
+            try e.ropeTable(),
+            out_view,
+            .{ .i = s.ring },
+            .{ .i = if (ratio > 0) fpg.psh else 0 },
+            .{ .i = hg },
+            .{ .i = total },
+        };
+        if (x8) {
+            var more: [5]Arg = undefined;
+            more[0] = try e.view(o.t.role, .f32, &.{ groups, n }, &.{ total, 1 }, scalesAt(total, groups, hg * hd) + e.row0 * 4);
+            for (more[1..], 0..) |*m, g| m.* = try e.weight("L{d}.attn.wo_a.{d}.suh", .{ L, g }, .f16, &.{hg * hd});
+            try e.ext("tf_dsv41_attn_cuda_v1.pf_x8", &(args ++ more));
+        } else try e.ext("tf_dsv41_attn_cuda_v1.pf", &args);
+    } else if (x8) return error.Unsupported else try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
+        .{ .name = "Q", .arg = q_view },
         .{ .name = "CV", .arg = cv },
         .{ .name = "CSC", .arg = cs },
         .{ .name = "cvs", .arg = .{ .i = cv.t.stride[0] } },
@@ -355,4 +480,32 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
     });
     if (pad) try pf_heads.extract(e, out_view, try e.view(o.t.role, .bf16, &.{ groups, n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2));
     if (s.staged) try e.glue("stage_out", &.{ slot[0], slot[1], .{ .i = ring0 }, rows[0], rows[1], .{ .i = s.ring }, .{ .i = @max(0, e.end() - W) }, .{ .i = e.end() } });
+}
+
+test "prefill attention emits tf_dsv41_attn_cuda_v1.pf when TF_DSV41_ATTN_PF_CUDA is enabled and KV is not split" {
+    const std = @import("std");
+    const cfg: @import("config.zig").Config = .{};
+    var w: @import("block.zig").Widths = .{};
+    for ([_]struct { on: bool, split: bool, layer: u32, want: []const u8 }{
+        .{ .on = false, .split = false, .layer = 2, .want = "_fused" },
+        .{ .on = true, .split = false, .layer = 0, .want = "tf_dsv41_attn_cuda_v1.pf" },
+        .{ .on = true, .split = false, .layer = 2, .want = "tf_dsv41_attn_cuda_v1.pf" },
+        .{ .on = true, .split = true, .layer = 2, .want = "_fused" },
+    }) |tc| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var o: @import("block.zig").Options = .{ .attn_pf_cuda = tc.on };
+        if (tc.split) o.pool = .{ .comp_pages = 16, .ik_pages = 16, .pts = 16, .split = true };
+        var e: E = .{ .a = arena.allocator(), .cfg = &cfg, .w = &w, .o = o, .n = 32, .start = 0 };
+        var seg: Seg = .{ .e = &e, .staged = false, .ring = 256 };
+        const q = try e.buf("L.q", .{}, .bf16, &.{ 32, 32 * 512 });
+        const kv = try e.buf("L.kv", .{}, .bf16, &.{ 32, 512 });
+        const out = try e.buf("L.o", .{}, .bf16, &.{ 4, 32, 8 * 512 });
+        try seg.core(tc.layer, q, kv, .none, false, false, out, 32);
+        var found: ?[]const u8 = null;
+        for (e.out.items) |c| if (std.mem.eql(u8, c.name, "_fused") or std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf")) {
+            found = c.name;
+        };
+        try std.testing.expectEqualStrings(tc.want, found.?);
+    }
 }

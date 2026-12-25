@@ -58,6 +58,8 @@ pub const Config = struct {
     /// TF_TP_MAILBOX_CE_KB: two-rank calls >= this size/rank use copy-engine (0 or > slot disables CE).
     mailbox_ce_bytes: usize = 1024 * 1024,
     failfast: bool = true,
+    /// TF_TP_FATE_THREADS=1: a failing rank logs what each of its threads waits for (threads.zig).
+    fate_threads: bool = false,
     /// After a failure: time for the HTTP threads to answer before exit 70.
     grace_ns: u64 = std.time.ns_per_s,
     /// Rank 1's memory report period on the fate channel (also how fast it notices rank 0 hanging up).
@@ -74,6 +76,8 @@ pub const Config = struct {
     roce_fast: u32 = 0,
     /// TF_TP_ROCE_BLOCKS: the largest RoCE grid, a power of two 1..16; launch shape only, the bytes are the same.
     roce_blocks: u32 = 16,
+    /// TF_TP_ROCE_TRACE=<file>: the proxy records every exchange's times in <file>.r<rank> (roce_trace.zig).
+    roce_trace: ?[]const u8 = null,
     /// Pin the proxy thread (it busy-spins one core between exchanges).
     roce_cpu: ?u32 = null,
     /// `shm` runs the RoCE protocol on one host without RDMA (tests); `verbs` is the real wire.
@@ -86,10 +90,16 @@ pub const Config = struct {
     /// TF_TP_PLAN_LINK=rdma: the follower polls the plan socket this long before blocking (TF_TP_PLAN_SPIN_US).
     plan_spin_ns: u64 = 0,
     plan_pin: ?PlanPin = null,
+    /// TF_TP_PLAN_DRAW=1: a follower opens the plan link again until its packets arrive on a CPU that spins (plan_draw.zig).
+    plan_draw: bool = false,
     /// The keyed graph cache settings a family builds with, set before `Session.open` (null: the family has none).
     graph_cache: ?graph_cache.Settings = null,
     /// TF_GRAPH_CACHE as read (`Cache.init` applies the same value); only its effect on `graph_cache` is compared.
     graph_cache_env: ?[]const u8 = null,
+    /// A family's own settings every rank must share, set before `Session.open` (null: none, the digest unchanged).
+    family: ?[32]u8 = null,
+    /// A family's own rank-shared settings as bytes to compare at the bootstrap (empty: the family has none set).
+    family_settings: []const u8 = "",
     /// TF_RANK_SECRET_FILE's key, proven on every bootstrap connection; none meets ranks on this host only.
     secret: auth.Secret = .none,
 
@@ -138,6 +148,7 @@ pub const Config = struct {
         c.mailbox_ll_bytes = 1024 * try int(usize, get, "TF_TP_MAILBOX_LL_KB", 0, 0, 1024);
         c.mailbox_ce_bytes = 1024 * try int(usize, get, "TF_TP_MAILBOX_CE_KB", 1024, 0, 1 << 20);
         if (get("TF_TP_FAILFAST")) |v| c.failfast = !(std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off"));
+        c.fate_threads = try int(u8, get, "TF_TP_FATE_THREADS", 0, 0, 1) == 1;
         c.grace_ns = try seconds(get, "TF_TP_FAILFAST_GRACE_S", 1.0, 0, 60);
         c.report_ns = try seconds(get, "TF_TP_PEER_MEM_S", 0.5, 0.01, 60);
         c.nccl_lib = nccl.Library.pathFrom(get("TF_NCCL_LIB")) catch return error.BadSetting;
@@ -161,6 +172,7 @@ pub const Config = struct {
             log.warn("TF_TP_ROCE_BLOCKS={d}: expected a power of two", .{c.roce_blocks});
             return error.BadSetting;
         }
+        c.roce_trace = get("TF_TP_ROCE_TRACE");
         if (get("TF_TP_ROCE_CPU")) |_| c.roce_cpu = try int(u32, get, "TF_TP_ROCE_CPU", 0, 0, 4095);
         if (get("TF_TP_ROCE_WIRE")) |w| c.roce_wire = std.meta.stringToEnum(@TypeOf(c.roce_wire), w) orelse {
             log.warn("TF_TP_ROCE_WIRE={s}: expected verbs or shm", .{w});
@@ -186,6 +198,18 @@ pub const Config = struct {
                 c.plan_pin = .auto;
             } else if (!std.mem.eql(u8, v, "-1") and !std.mem.eql(u8, v, "off")) {
                 c.plan_pin = .{ .cpu = try int(u32, get, "TF_TP_PLAN_PIN", 0, 0, 4095) };
+            }
+        }
+        if (get("TF_TP_PLAN_DRAW")) |raw| {
+            const v = std.mem.trim(u8, raw, " ");
+            if (!std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "1")) {
+                log.warn("TF_TP_PLAN_DRAW={s}: expected 0 or 1", .{raw});
+                return error.BadSetting;
+            }
+            c.plan_draw = v[0] == '1';
+            if (c.plan_draw and (c.plan_spin_ns == 0 or c.plan_pin == null)) {
+                log.warn("TF_TP_PLAN_DRAW=1 needs a plan thread that spins on a CPU of its own: TF_TP_PLAN_LINK=rdma, TF_TP_PLAN_SPIN_US above 0, TF_TP_PLAN_PIN=auto or a CPU", .{});
+                return error.BadSetting;
             }
         }
         c.graph_cache_env = get("TF_GRAPH_CACHE");
@@ -232,7 +256,13 @@ pub const Config = struct {
             h.update("four-rank-relay");
             h.update(std.mem.asBytes(&c.roce_relay_max_bytes));
         }
+        if (c.family_settings.len != 0) {
+            h.update("family-settings");
+            h.update(std.mem.asBytes(&c.family_settings.len));
+            h.update(c.family_settings);
+        }
         if (c.graph_cache) |g| h.update(&g.effective(c.graph_cache_env).digest());
+        if (c.family) |f| h.update(&f);
         var out: [32]u8 = undefined;
         h.final(&out);
         return out;
@@ -324,6 +354,16 @@ test "TF_NCCL_LIB follows the loader's rule: a path is kept, blank keeps libnccl
     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
 }
 
+test "family settings join the agreement digest: a rank with others or none disagrees, none at all keeps the digest" {
+    const t = std.testing;
+    const on: Config = .{ .family_settings = "TF_DSV41_INDEX_TP_SHARD=1" };
+    const same: Config = .{ .family_settings = "TF_DSV41_INDEX_TP_SHARD=1", .rank = 1 };
+    try t.expectEqualSlices(u8, &on.digest(), &same.digest());
+    try t.expect(!std.mem.eql(u8, &on.digest(), &(Config{ .family_settings = "TF_DSV41_INDEX_TP_SHARD=2" }).digest()));
+    try t.expect(!std.mem.eql(u8, &on.digest(), &(Config{}).digest()));
+    try t.expectEqualSlices(u8, &(Config{}).digest(), &(Config{ .family_settings = "" }).digest());
+}
+
 test "bad settings are refused and the digest ignores the rank" {
     Fake.pairs = &.{.{ "TF_TP_RANK", "2" }};
     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
@@ -361,6 +401,16 @@ test "the plan link's spin and pin, the RoCE grid cap" {
     const s = try Config.parse(&Fake.get);
     try std.testing.expectEqual(@as(u64, 200 * 1000), s.plan_spin_ns);
     try std.testing.expect(s.plan_pin == null);
+    try std.testing.expect(!p.plan_draw);
+    Fake.pairs = &.{ .{ "TF_TP_PLAN_LINK", "rdma" }, .{ "TF_TP_PLAN_PIN", "auto" }, .{ "TF_TP_PLAN_DRAW", "1" } };
+    try std.testing.expect((try Config.parse(&Fake.get)).plan_draw);
+    // no CPU would be awake for the packets: refused, not ignored
+    Fake.pairs = &.{ .{ "TF_TP_PLAN_LINK", "rdma" }, .{ "TF_TP_PLAN_DRAW", "1" } };
+    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+    Fake.pairs = &.{ .{ "TF_TP_PLAN_PIN", "auto" }, .{ "TF_TP_PLAN_DRAW", "1" } };
+    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+    Fake.pairs = &.{ .{ "TF_TP_PLAN_LINK", "rdma" }, .{ "TF_TP_PLAN_PIN", "auto" }, .{ "TF_TP_PLAN_DRAW", "yes" } };
+    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
     Fake.pairs = &.{.{ "TF_TP_PLAN_LINK", "udp" }};
     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
     Fake.pairs = &.{}; // the RoCE grid cap: 16 unset, powers of two only
@@ -486,4 +536,18 @@ test "rank secret settings: validate control bytes before reading an existing ke
     Fake.pairs = &.{.{ "TF_RANK_SECRET_FILE", path }};
     defer Fake.pairs = &.{};
     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+}
+
+test "no family setting leaves the digest the base's, byte for byte; a family setting changes it" {
+    const c: Config = .{ .graph_cache = .{ .max = 8 } };
+    // the digest's fields before `family`, in its order (two ranks with the setting off agree on exactly these bytes)
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    inline for (.{ "world", "backend", "mailbox_max_bytes", "roce_chunked_bytes", "failfast", "roce_wire", "roce_fallback" }) |f| h.update(std.mem.asBytes(&@field(c, f)));
+    h.update(&c.graph_cache.?.effective(c.graph_cache_env).digest());
+    var base: [32]u8 = undefined;
+    h.final(&base);
+    try std.testing.expectEqualSlices(u8, &base, &c.digest());
+    var f = c;
+    f.family = @splat(0);
+    try std.testing.expect(!std.mem.eql(u8, &base, &f.digest()));
 }

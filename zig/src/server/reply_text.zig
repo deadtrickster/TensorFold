@@ -44,7 +44,7 @@ pub fn openersOf(m: Markers) Openers {
 /// Whether the text after an opener is a call's payload, may still become one, or is prose that names the opener.
 pub fn payloadOf(rest: []const u8, o: Openers, which: usize, finished: bool) enum { call, wait, prose } {
     if (o.leads[which].len == 0) return .call;
-    const body = std.mem.trimStart(u8, rest, " \t\r\n");
+    const body = pyLstrip(rest);
     for (o.leads[which]) |lead| if (std.mem.startsWith(u8, body, lead)) return .call;
     if (!finished) for (o.leads[which]) |lead| if (std.mem.startsWith(u8, lead, body)) return .wait;
     return .prose;
@@ -280,14 +280,20 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
             },
         }
         try out.appendSlice(a, text[pos..start.?]);
-        const end = findTag(text, after, o.calls[which][1]) orelse {
+        const end_pos = if (@import("tool_dsml.zig").openedBy(text[start.?..])) |sp|
+            @import("tool_dsml.zig").blockEnd(text, .{ .at = start.?, .spelling = sp })
+        else if (findTag(text, after, o.calls[which][1])) |e|
+            e + o.calls[which][1].len
+        else
+            null;
+        const next_pos = end_pos orelse {
             // a finished reply's envelope that never closed is text, as tool_parse.parse keeps it in the content
             if (finished) try out.appendSlice(a, text[start.?..]);
             return out.items;
         };
         // Final parsing may retain this envelope, so later prose must not overtake it.
         if (defer_closed) return out.items;
-        pos = end + o.calls[which][1].len;
+        pos = next_pos;
         search = pos;
         code.jumpTo(pos);
     }

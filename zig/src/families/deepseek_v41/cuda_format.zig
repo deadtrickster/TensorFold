@@ -54,6 +54,7 @@ pub fn exl3Knob(o: block.Options, l2pf: bool, ex_stacks: bool, forms_inplace: bo
     if (o.pfd != null) return "TF_DSV41_PF_DENSE";
     if (o.gm_v2 != .off) return "TF_DSV41_GM_V2";
     if (o.gm_gu2) return "TF_DSV41_GM_GU2";
+    if (o.gm_fp8_wide != 0) return "TF_DSV41_GM_FP8_WIDE";
     if (o.x3ld_epi) return "TF_DSV41_X3LD_EPI";
     if (o.router_group_rot) return "TF_DSV41_ROUTER_GROUP_ROT";
     if (o.pf_tbo) return "TF_DSV41_PF_TBO";

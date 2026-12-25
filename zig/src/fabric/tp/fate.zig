@@ -33,6 +33,8 @@ pub const Fate = struct {
     usable: *const fn () u64 = memAvailable,
     /// The process exit; tests replace it (it may return there).
     exit_fn: *const fn (u8) void = exitNow,
+    /// TF_TP_FATE_THREADS: a failure lists what every thread of this process waits for, before anything is aborted.
+    threads: ?*const fn (rank: u32) void = null,
     hooks: [max_hooks]Hook = undefined,
     n_hooks: std.atomic.Value(u32) = .init(0),
     dead: std.atomic.Value(bool) = .init(false),
@@ -51,7 +53,7 @@ pub const Fate = struct {
 
     /// The channel over the bootstrap's sockets (`Bootstrap.release`); `start` runs its thread.
     pub fn init(cfg: Config, fds: [max_ranks]sock.Fd) Fate {
-        return .{ .rank = cfg.rank, .world = cfg.world, .fds = fds, .grace_ns = cfg.grace_ns, .report_ns = cfg.report_ns };
+        return .{ .rank = cfg.rank, .world = cfg.world, .fds = fds, .grace_ns = cfg.grace_ns, .report_ns = cfg.report_ns, .threads = if (cfg.fate_threads) @import("threads.zig").report else null };
     }
 
     pub fn start(f: *Fate) !void {
@@ -190,6 +192,7 @@ pub const Fate = struct {
     }
 
     fn runHooks(f: *Fate, r: []const u8) void {
+        if (f.threads) |list| list(f.rank); // here, not on the exiting thread: neither the exit nor the peer waits for it
         const n = f.n_hooks.load(.acquire);
         for (f.hooks[0..n]) |h| h.call(h.ctx, r);
     }
@@ -332,6 +335,38 @@ test "Failure boundaries: an abort worker that cannot start never runs a blockin
     try std.testing.expectEqual(@as(u32, 1), Fail.exits);
     try std.testing.expect(f.exited.load(.acquire));
     try std.testing.expect(f.hook_thread == null);
+}
+
+test "Failure boundaries: a failure lists the threads once, before the first abort hook; without the setting nothing does" {
+    const Order = struct {
+        var seen: [8]u8 = undefined;
+        var n: usize = 0;
+        fn add(c: u8) void {
+            seen[n] = c;
+            n += 1;
+        }
+        fn list(rank: u32) void {
+            add('0' + @as(u8, @intCast(rank)));
+        }
+        fn hook(_: *anyopaque, _: []const u8) void {
+            add('h');
+        }
+        fn exit(_: u8) void {}
+    };
+    try std.testing.expect(Fate.init(.{ .world = 1 }, @splat(-1)).threads == null);
+    try std.testing.expect(Fate.init(.{ .world = 1, .fate_threads = true }, @splat(-1)).threads.? == @import("threads.zig").report);
+    for ([_]bool{ true, false }) |on| {
+        Order.n = 0;
+        var f = Fate.init(.{ .rank = 1, .world = 2, .grace_ns = 0 }, @splat(-1));
+        defer f.close();
+        f.exit_fn = Order.exit;
+        if (on) f.threads = Order.list;
+        f.onFail(.{ .ctx = &f, .call = Order.hook });
+        f.die("a test", true);
+        f.hook_thread.?.join();
+        f.hook_thread = null;
+        try std.testing.expectEqualStrings(if (on) "1h" else "h", Order.seen[0..Order.n]);
+    }
 }
 
 /// Rank 0's watcher after rank 1's FAIL header declares `peer_text`: what it keeps, gives its hooks and sends rank 2.

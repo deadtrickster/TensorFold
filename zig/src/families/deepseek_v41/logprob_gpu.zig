@@ -7,6 +7,9 @@ const Row = @import("lanes").logprob.Row;
 
 pub const op: i64 = 68;
 
+/// Where a scored prompt's rows go: the whole prompt's ids (row p is scored against ids[p + 1]) and `k` best tokens a row.
+pub const Sink = struct { gpa: std.mem.Allocator, ids: []const u32, k: u8, rows: *std.ArrayList(Row) };
+
 pub const State = struct {
     captured: pipe.Capture = .{},
     buffers: [2]?cuda.DeviceBuffer = @splat(null),

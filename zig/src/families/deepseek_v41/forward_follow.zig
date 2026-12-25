@@ -15,6 +15,8 @@ pub const op_stop: i64 = 4;
 pub const op_ds_ingest: i64 = 5;
 pub const op_ds_propose: i64 = 6;
 pub const op_prefill: i64 = 7;
+/// 69: op_prefill's frames for a prompt piece whose every row is scored (forward_score.zig)
+pub const op_scored: i64 = @import("forward_score.zig").op;
 /// 60: [op, ids...] the next prompt piece's ids for the coming prefill's Engram read-ahead (prefillAhead)
 pub const op_ahead: i64 = 60;
 pub const op_sess_save: i64 = 8;
@@ -34,8 +36,10 @@ pub const op_tree_drop: i64 = 20;
 /// 44: [op, end] the CED decoder replay (finishPrompt); 45: a prompt snapshot (ops 44-47: CED replay)
 pub const op_ced_finish: i64 = 44;
 pub const op_sess_prompt: i64 = 45;
-/// 48: [op, need, n, spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
+/// 48: [op, need, n, key_len, key..., spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
 pub const op_sess_admit: i64 = 48;
+/// 49: [op, id, position, key words, ids...] a resume inside entry `id`, whose position is given, after `ids`
+pub const op_sess_rewind: i64 = 49;
 
 /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
 pub const op_pf_multi: i64 = 52;
@@ -148,6 +152,7 @@ pub fn drop(f: *Forward) !void {
 pub fn release(f: *Forward) !void {
     if (f.leads()) try f.link.?.send(&.{op_release});
     if (f.transaction.state.pending != null) try f.transaction.rollback();
+    if (f.prefill_state != null) try (try hooks.prefill()).leave(f);
     if (f.sess) |x| return x.reset(x.ptr);
     if (f.kv) |k| try k.release();
     f.slot = .{};
@@ -155,11 +160,20 @@ pub fn release(f: *Forward) !void {
 
 /// Rank 0: [op, id, position, key words, ids...]; RAM restores omit the ids.
 pub fn sendRestore(f: *Forward, id: u32, want: Forward.Want, ids: ?[]const u32) !void {
+    return sendEntry(f, op_sess_restore, id, want, ids);
+}
+
+/// Rank 0: a resume inside an entry (op_sess_rewind), `ids` the prompt up to there.
+pub fn sendRewind(f: *Forward, id: u32, want: Forward.Want, ids: []const u32) !void {
+    return sendEntry(f, op_sess_rewind, id, want, ids);
+}
+
+fn sendEntry(f: *Forward, op: i64, id: u32, want: Forward.Want, ids: ?[]const u32) !void {
     if (!f.leads()) return;
     const extra = if (ids) |x| x.len else 0;
     const msg = try f.gpa.alloc(i64, 5 + extra);
     defer f.gpa.free(msg);
-    msg[0] = op_sess_restore;
+    msg[0] = op;
     msg[1] = id;
     want.encode(msg[2..5]);
     if (ids) |x| for (x, msg[5..]) |t, *y| {
@@ -176,12 +190,13 @@ pub fn sendSess(f: *Forward, op: enum { save, prompt }, id: u32) !void {
     }, id });
 }
 
-/// Rank 0: a request's admission to the followers (before running it): its pages and the entries to evict first.
-pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32) !void {
+/// Rank 0: a request's admission to the followers (before running it): its key words, its pages and the entries to evict first.
+pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32, key: []const u32) !void {
     if (!f.leads()) return;
     var msg: std.ArrayList(i64) = .empty;
     defer msg.deinit(f.gpa);
-    try msg.appendSlice(f.gpa, &.{ op_sess_admit, need, @intCast(spills.len) });
+    try msg.appendSlice(f.gpa, &.{ op_sess_admit, need, @intCast(spills.len), @intCast(key.len) });
+    for (key) |k| try msg.append(f.gpa, k);
     for (spills) |id| try msg.append(f.gpa, id);
     try f.link.?.send(msg.items);
 }
@@ -238,6 +253,29 @@ pub fn follow(f: *Forward) !void {
     }
 }
 
+/// What a follower's operations keep between two messages: a window's ids, a prompt's frames, a pick's rows.
+pub const Kept = struct {
+    ids: std.ArrayList(u32) = .empty,
+    prompt: std.ArrayList(u32) = .empty,
+    picks: std.ArrayList(u32) = .empty,
+
+    pub fn deinit(k: *Kept, gpa: std.mem.Allocator) void {
+        k.ids.deinit(gpa);
+        k.prompt.deinit(gpa);
+        k.picks.deinit(gpa);
+    }
+};
+
+/// One of the leader's operations inside a cut prompt piece (turns.zig), refused as `follow` refuses it; a stop never comes there.
+pub fn one(f: *Forward, msg: []const i64, k: *Kept) !void {
+    const ended = followOp(f, msg, &k.ids, &k.prompt, &k.picks) catch |e| {
+        if (!recoverable(msg[0], e)) return e;
+        std.log.scoped(.dsv41).warn("rank {d}: operation {d} failed ({t}) inside a prompt piece, as on rank 0: the next one", .{ f.comm.rank(), msg[0], e });
+        return;
+    };
+    if (ended) return error.StopInsideTurn;
+}
+
 /// One of the leader's operations (follow); true: `stop`.
 fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *std.ArrayList(u32), picks: *std.ArrayList(u32)) !bool {
     switch (msg[0]) {
@@ -256,14 +294,14 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
             try picks.resize(f.gpa, @intCast(msg[1]));
             try f.greedy(picks.items);
         },
-        op_prefill => {
+        op_prefill, op_scored => {
             const total: usize = @intCast(msg[1]);
             const at: usize = @intCast(msg[2]);
             if (at == 0) prompt.clearRetainingCapacity();
             if (at != prompt.items.len) return error.BadPlan;
             for (msg[3..]) |t| try prompt.append(f.gpa, @intCast(t));
             if (prompt.items.len > total) return error.BadPlan;
-            if (prompt.items.len == total) try f.prefill(prompt.items);
+            if (prompt.items.len == total) if (msg[0] == op_scored) try (try hooks.prefill()).scored(f, prompt.items, null) else try f.prefill(prompt.items);
         },
         op_ahead => {
             var nx: std.ArrayList(u32) = .empty;
@@ -294,6 +332,14 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
             const want = try Forward.Want.decode(msg[2..5]);
             for (msg[5..]) |id| if (id < 0 or id > std.math.maxInt(u32)) return error.BadPlan;
             try x.restore(x.ptr, @intCast(msg[1]), want, msg[5..]);
+        },
+        op_sess_rewind => {
+            const x = f.sess orelse return error.BadPlan;
+            const run_ = x.rewind orelse return error.BadPlan;
+            if (msg.len < 6 or msg[1] < 0 or msg[1] > std.math.maxInt(u32)) return error.BadPlan;
+            const want = try Forward.Want.decode(msg[2..5]);
+            for (msg[5..]) |id| if (id < 0 or id > std.math.maxInt(u32)) return error.BadPlan;
+            try run_(x.ptr, @intCast(msg[1]), want, msg[5..]);
         },
         op_sess_prompt => {
             const x = f.sess orelse return error.BadPlan;
@@ -363,17 +409,18 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
     return false;
 }
 
-fn recoverable(op: i64, err: anyerror) bool {
+/// Whether `err` of operation `op` was a refusal before its first launch, the same on every rank: the engine goes on.
+pub fn recoverable(op: i64, err: anyerror) bool {
     if (err == error.MissingTritonVariant) return true;
     if (err != error.PoolExhausted) return false;
     return switch (op) {
-        op_window, op_prefill, op_pf_multi, @import("slots.zig").op_rows => true,
+        op_window, op_prefill, op_scored, op_pf_multi, @import("slots.zig").op_rows => true,
         else => false,
     };
 }
 test "follower refusals: only agreed pre-launch pool operations continue; device and transport errors remain fatal" {
     const t = std.testing;
-    for ([_]i64{ op_window, op_prefill, op_pf_multi, @import("slots.zig").op_rows }) |op| {
+    for ([_]i64{ op_window, op_prefill, op_scored, op_pf_multi, @import("slots.zig").op_rows }) |op| {
         try t.expect(recoverable(op, error.PoolExhausted));
         for ([_]anyerror{ error.CudaFailed, error.CudaContextLost, error.BackendFailed, error.PeerFailed, error.Timeout }) |err|
             try t.expect(!recoverable(op, err));

@@ -65,6 +65,19 @@ pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32
     return ins.id;
 }
 
+/// The first `pos` positions of a RAM entry into an empty slot, whole shared pages: a resume inside the entry. Its bounded
+/// state belongs to its end and is not used; the caller rebuilds the slot's.
+pub fn adoptRam(s: *Store, id: u32, slot: *Slot, pos: u64) !void {
+    const e = s.index.get(id);
+    if (!e.ram) return error.NotInRam;
+    if (pos == 0 or pos > e.pos or pos % s.pool.page != 0) return error.BadLength;
+    const full: u32 = @intCast(pos / s.pool.page);
+    try slot.adopt(e.extra.pages[0..full]);
+    if (e.extra.origin) |o| slot.origin = .{ .key = o.key, .pages = @min(o.pages, full) };
+    s.touch(id);
+    s.stats.hits_ram += 1;
+}
+
 /// A RAM entry into an empty slot: full pages shared, the partial last page copied; returns its bounded state.
 pub fn restoreRam(s: *Store, id: u32, slot: *Slot) !Bounded {
     const e = s.index.get(id);

@@ -195,20 +195,27 @@ const Run = struct {
         try r.o.downCombine(t.z.ptr, r.pick, m.svh_d.ptr, t.y.ptr, r.wts, t.out.ptr, r.R, P, D, 1, r.slots, m.Et, r.bf16);
     }
 
-    /// TF_DSV41_X3LD_EPI's two
-    fn fused(r: *const Run, t: *const Outs) !void {
+    /// TF_DSV41_X3LD_EPI's two, in one of their forms
+    fn fused(r: *const Run, t: *const Outs, form: Form) !void {
         const m = r.m;
-        try r.o.x3ldEpi(r.grouped(true, 0, t.z.ptr), .gu, 1, .{ .pick = r.pick, .sv0 = m.svh_g.ptr, .sv1 = m.svh_u.ptr, .sd = m.suh_d.ptr, .xd = t.xd.ptr, .ticket = r.ticket, .E = @intCast(m.Et), .limit = limit, .act_mode = 1 });
-        try r.o.x3ldEpi(r.grouped(false, t.xd.ptr, t.z.ptr), if (r.bf16) .dnb else .dn, 1, .{ .pick = r.pick, .sv0 = m.svh_d.ptr, .y = t.y.ptr, .wts = r.wts, .out = t.out.ptr, .ticket = r.ticket, .E = @intCast(m.Et) });
+        const gu: exl3.Epi = .{ .pick = r.pick, .sv0 = m.svh_g.ptr, .sv1 = m.svh_u.ptr, .sd = m.suh_d.ptr, .xd = t.xd.ptr, .ticket = r.ticket, .E = @intCast(m.Et), .limit = limit, .act_mode = 1 };
+        const g = r.grouped(true, 0, t.z.ptr);
+        if (form.fill == 0) try r.o.x3ldEpi(g, form.gu, form.pd, gu) else try r.o.x3ldEpiFill(g, gu, .{ .tp = m.down.table.ptr, .k2 = m.down.k2.ptr, .K = I, .N = D, .blocks = form.fill });
+        try r.o.x3ldEpi(r.grouped(false, t.xd.ptr, t.z.ptr), if (r.bf16) .dnb else .dn, form.pd, .{ .pick = r.pick, .sv0 = m.svh_d.ptr, .y = t.y.ptr, .wts = r.wts, .out = t.out.ptr, .ticket = r.ticket, .E = @intCast(m.Et) });
     }
 };
+
+/// Gate/up plain or wide (TF_DSV41_X3LD_EPI_GU_WIDE), the tiles both halves read ahead (.._PD_GU, .._PD), and the down
+/// half's column blocks gate/up's idle blocks fetch (.._GU_FILL).
+const Form = struct { gu: exl3.EpiKind, pd: u32, fill: c_int = 0 };
+const forms = [_]Form{ .{ .gu = .gu, .pd = 1 }, .{ .gu = .gu, .pd = 2 }, .{ .gu = .guw, .pd = 1 }, .{ .gu = .guw, .pd = 2 }, .{ .gu = .guf, .pd = 2, .fill = 2 } };
 
 fn median(xs: []f32) f32 {
     std.mem.sort(f32, xs, {}, std.sort.asc(f32));
     return xs[xs.len / 2];
 }
 
-fn timeIt(stream: cuda.Stream, d: *const cuda.Driver, r: *const Run, t: *const Outs, fused: bool, reps: usize) !f32 {
+fn timeIt(stream: cuda.Stream, d: *const cuda.Driver, r: *const Run, t: *const Outs, form: ?Form, reps: usize) !f32 {
     var t0 = try cuda.Event.init(d, true);
     defer t0.deinit();
     var t1 = try cuda.Event.init(d, true);
@@ -217,7 +224,7 @@ fn timeIt(stream: cuda.Stream, d: *const cuda.Driver, r: *const Run, t: *const O
     const n = @min(reps, ms.len);
     for (0..n) |i| {
         try t0.record(stream);
-        if (fused) try r.fused(t) else try r.unfused(t);
+        if (form) |f| try r.fused(t, f) else try r.unfused(t);
         try t1.record(stream);
         try t1.synchronize();
         ms[i] = try cuda.Event.elapsedMs(t0, t1);
@@ -324,19 +331,25 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
         var got = try Outs.init(d, P, R, std.mem.sliceAsBytes(y0));
         defer got.deinit();
         const r: Run = .{ .o = o, .m = m, .R = R, .slots = slots, .pick = pick_d.ptr, .wts = wts.ptr, .uids = uids.ptr, .ucount = ucount.ptr, .members = members.ptr, .xg = xg.ptr, .xu = xu.ptr, .ticket = ticket.ptr, .bf16 = cs.bf16 };
-        for (0..2) |_| {
-            try r.unfused(&ref);
-            try r.fused(&got);
-        }
-        try stream.synchronize();
         const label = try std.fmt.allocPrint(gpa, "x3ld-epi {s} {s} out, {d} rows", .{ m.name, if (cs.bf16) "bf16" else "fp32", R });
         defer gpa.free(label);
         std.debug.print("{s}: {d} pairs, {d} pruned\n", .{ label, P, pruned });
-        // Xd, y, out (Z is scratch: the unfused down overwrites gate/up's, the fused down does not store its own)
-        try sameDevice(gpa, "Xd", got.xd, ref.xd, 2 * P * I);
-        try sameDevice(gpa, "y", got.y, ref.y, 4 * P * D);
-        try sameDevice(gpa, "out", got.out, ref.out, (if (cs.bf16) @as(usize, 2) else 4) * R * D);
-        {
+        try r.unfused(&ref);
+        try r.unfused(&ref);
+        const tu = try timeIt(stream, d, &r, &ref, null, reps);
+        var tf: f32 = undefined;
+        for (forms, 0..) |f, fi| {
+            try got.xd.fill8(0, null);
+            try got.out.fill8(0xff, null);
+            for (0..2) |_| {
+                try got.z.fill32(0x7fc0_0000, stream.handle); // a gate/up sum that comes late or never must not find the last run's
+                try r.fused(&got, f);
+            }
+            try stream.synchronize();
+            // Xd, y, out (Z is scratch: the unfused down overwrites gate/up's, the fused down does not store its own)
+            try sameDevice(gpa, "Xd", got.xd, ref.xd, 2 * P * I);
+            try sameDevice(gpa, "y", got.y, ref.y, 4 * P * D);
+            try sameDevice(gpa, "out", got.out, ref.out, (if (cs.bf16) @as(usize, 2) else 4) * R * D);
             const tk = try gpa.alloc(i32, tw);
             defer gpa.free(tk);
             try ticket.download(0, std.mem.sliceAsBytes(tk));
@@ -344,17 +357,17 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8, reps_arg: ?
                 std.debug.print("FAIL {s}: ticket word {d} is {d} after the launches\n", .{ label, i, v });
                 return error.TicketNotReset;
             };
+            const ms = try timeIt(stream, d, &r, &got, f, reps);
+            // the timed runs must leave the same bits too
+            try stream.synchronize();
+            try sameDevice(gpa, "out after the timed runs", got.out, ref.out, (if (cs.bf16) @as(usize, 2) else 4) * R * D);
+            std.debug.print("  BITEXACT {t} {d} ahead; unfused {d:.3} ms (4 launches), fused {d:.3} ms (2 launches): {d:.1} us ({d:.1}%)\n", .{ f.gu, f.pd, tu, ms, 1000.0 * (tu - ms), 100.0 * (ms - tu) / tu });
+            if (fi == 0) tf = ms;
         }
-        const tu = try timeIt(stream, d, &r, &ref, false, reps);
-        const tf = try timeIt(stream, d, &r, &got, true, reps);
-        // the timed runs must leave the same bits too
-        try stream.synchronize();
-        try sameDevice(gpa, "out after the timed runs", got.out, ref.out, (if (cs.bf16) @as(usize, 2) else 4) * R * D);
-        std.debug.print("  BITEXACT; unfused {d:.3} ms (4 launches), fused {d:.3} ms (2 launches): {d:.1} us ({d:.1}%)\n", .{ tu, tf, 1000.0 * (tu - tf), 100.0 * (tf - tu) / tu });
         if (cs.bf16 and m == &backbone) {
             total_u += tu;
             total_f += tf;
         }
     };
-    check.pass("BITEXACT x3ld-epi: fused == unfused (Z, Xd, y, out) at {d} row counts x 3 cases; backbone bf16 sum unfused {d:.3} ms, fused {d:.3} ms", .{ nrows, total_u, total_f });
+    check.pass("BITEXACT x3ld-epi: fused == unfused (Z, Xd, y, out) at {d} row counts x 3 cases x {d} forms; backbone bf16 sum unfused {d:.3} ms, fused (first form) {d:.3} ms", .{ nrows, forms.len, total_u, total_f });
 }

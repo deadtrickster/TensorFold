@@ -8,6 +8,7 @@ const bootstrap = @import("bootstrap.zig");
 const sock = @import("sock.zig");
 const reference = @import("reference.zig");
 const Bootstrap = bootstrap.Bootstrap;
+const Trace = @import("roce_trace.zig").Trace;
 
 const Run = struct {
     port: u16,
@@ -29,6 +30,9 @@ const Run = struct {
     stripes: u32 = 1,
     /// Each rank's shm posts as the tap saw them: how many, and how many left their slot or the region.
     taps: [2]Tap = .{ .{}, .{} },
+    /// TF_TP_ROCE_TRACE: both ranks record here, and rank 1 reaches every op this much later
+    trace: ?[]const u8 = null,
+    lag_ns: u64 = 0,
 };
 
 /// Counts an shm wire's posts and any stripe outside its slot, its flag words or the region.
@@ -62,7 +66,8 @@ fn body(run: *Run, me: u32, lfd: sock.Fd) ?anyerror {
     if (run.wire == .verbs) _ = rv.parseSpecs(run.devs[me], @ptrCast(&spec)) catch |e| return e;
     const mine = &run.taps[me];
     mine.tap = .{ .ctx = mine, .seen = Tap.seen };
-    const r = roce.Roce.init(null, &b, "", .{ .wire = run.wire, .hcas = if (run.wire == .verbs) &spec else &.{}, .max_bytes = run.max_bytes, .timeout_ns = run.timeout_ns, .shm_stripes = run.stripes, .tap = &mine.tap }) catch |e| return e;
+    const trace: ?Trace = if (run.trace) |p| Trace.init(p, me, 4096) catch |e| return e else null;
+    const r = roce.Roce.init(null, &b, "", .{ .trace = trace, .wire = run.wire, .hcas = if (run.wire == .verbs) &spec else &.{}, .max_bytes = run.max_bytes, .timeout_ns = run.timeout_ns, .shm_stripes = run.stripes, .tap = &mine.tap }) catch |e| return e;
     defer r.deinit();
     var abort_thread: ?std.Thread = null;
     defer if (abort_thread) |t| t.join();
@@ -79,6 +84,7 @@ fn body(run: *Run, me: u32, lfd: sock.Fd) ?anyerror {
             if (run.abort_after_ms) |ms| abort_thread = std.Thread.spawn(.{}, abortLater, .{ r, ms }) catch null;
         };
         // sizes from 1 byte to the slot, odd ones included, both slots and wrap-arounds
+        if (me == 1 and run.lag_ns > 0) sock.sleepNs(run.lag_ns);
         const n = 1 + (k * 7919) % (if (run.chunked) 4 * run.max_bytes else run.max_bytes);
         reference.fill(in[0..n], .u8, me, k);
         reference.fill(peer[0..n], .u8, 1 - me, k);
@@ -135,6 +141,53 @@ test "the shm wire striped as over two HCAs: every post inside its slot and the 
         try std.testing.expectEqual(@as(u32, 2000), t.posts);
         try std.testing.expectEqual(@as(u32, 0), t.outside);
     }
+}
+
+test "the trace over the shm wire: every exchange recorded on both ranks, and the late rank named without comparing clocks" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var pb: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/trace", .{&dir.sub_path});
+    const lag: u64 = 300 * std.time.ns_per_us;
+    var run: Run = .{ .port = 0, .wire = .shm, .ops = 200, .stripes = 2, .trace = path, .lag_ns = lag };
+    try twoRanks(&run);
+    for (run.errs) |e| if (e) |err| return err;
+    const rt = @import("roce_trace.zig");
+    var files: [2][]align(8) u8 = undefined;
+    for (&files, 0..) |*f, me| {
+        var nb: [300]u8 = undefined;
+        const name = try std.fmt.bufPrint(&nb, "{s}.r{d}", .{ path, me });
+        f.* = try std.Io.Dir.cwd().readFileAllocOptions(std.testing.io, name, std.testing.allocator, .unlimited, .@"8", null);
+    }
+    defer for (files) |f| std.testing.allocator.free(f);
+    // Both ranks share this host's clock, so the truth is at hand: the doorbells themselves say who was late. The
+    // serving ranks have no common clock, and must get the same answer from each rank's own differences.
+    var decided: u32 = 0;
+    for (1..201) |k| {
+        var x: [2]rt.Record = undefined;
+        for (files, &x) |f, *y| {
+            const all: [*]const rt.Record = @ptrCast(@alignCast(f[rt.header_bytes..].ptr));
+            y.* = all[k];
+            try std.testing.expectEqual(@as(u32, @intCast(k)), y.seq);
+            try std.testing.expect(y.bytes >= 16 and y.bytes % 16 == 0);
+            try std.testing.expect(y.arrive != 0);
+            if (y.door == 0) {
+                // no true time: rung before the doorbell of k + 1, which the same pass took (seen before k was posted)
+                try std.testing.expect(k < 200 and all[k + 1].door != 0 and all[k + 1].door <= y.posted);
+            } else try std.testing.expect(y.posted >= y.door);
+        }
+        // a write never arrives before the peer's doorbell, whichever rank was early
+        try std.testing.expect(x[0].arrive >= x[1].door and x[1].arrive >= x[0].door);
+        if (x[0].door == 0 or x[1].door == 0) continue;
+        const one_way = @max(x[0].arrive - x[1].door, x[1].arrive - x[0].door);
+        const truth: i64 = @as(i64, @intCast(x[1].door)) - @as(i64, @intCast(x[0].door));
+        if (@abs(truth) <= one_way) continue; // closer than the wire: either answer is right
+        decided += 1;
+        const lateness = rt.lateness(x[0], x[1]);
+        try std.testing.expect((lateness > 0) == (truth > 0));
+        try std.testing.expect(@abs(lateness - truth) <= one_way);
+    }
+    try std.testing.expect(decided > 0);
 }
 
 test "chunked gathers over the shm wire: strides up to four slots in slot-sized ops, tails empty on both ranks skipped" {

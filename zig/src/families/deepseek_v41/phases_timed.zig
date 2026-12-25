@@ -17,10 +17,22 @@ pub const TimedTarget = struct {
         return .{ .ptr = t, .vtable = if (t.inner.vtable.scored_prompt != null) &scored_vtable else &vtable };
     }
 
-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .resumed = resumed, .first_mask = firstMask };
+    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .resume_piece = resumePiece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .key = key, .marks = marks, .score = score, .resumed = resumed, .first_mask = firstMask };
 
     fn images(p: *anyopaque, slot: u32, list: []const lanes.stream.Image) anyerror!void {
         return self(p).inner.setImages(slot, list);
+    }
+
+    fn key(p: *anyopaque, slot: u32, words: []const u32) anyerror!void {
+        return self(p).inner.setKey(slot, words);
+    }
+
+    fn marks(p: *anyopaque, slot: u32, m: iface.Marks) anyerror!void {
+        return self(p).inner.setMarks(slot, m);
+    }
+
+    fn score(p: *anyopaque, slot: u32, s: iface.Score) anyerror!void {
+        return self(p).inner.setScore(slot, s);
     }
 
     fn firstMask(p: *anyopaque, slot: u32, bits: []const u32) void {
@@ -88,6 +100,10 @@ pub const TimedTarget = struct {
         return t.inner.piece(slot, ids, start, end, save);
     }
 
+    fn resumePiece(p: *anyopaque) anyerror!void {
+        return self(p).inner.resumePiece();
+    }
+
     fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
         const t = self(p);
         const tm = ph.start(t.p, .prefill);
@@ -148,8 +164,8 @@ pub const TimedPass = struct {
         return .{ .ptr = t, .vtable = if (t.inner.vtable.begin != null) &vtable_begin else &vtable };
     }
 
-    const vtable: iface.Pass.VTable = .{ .ingest = ingest, .propose = propose, .reset = reset, .markov = markov };
-    const vtable_begin: iface.Pass.VTable = .{ .ingest = ingest, .propose = propose, .reset = reset, .markov = markov, .begin = begin, .collect = collect, .arm = arm };
+    const vtable: iface.Pass.VTable = .{ .ingest = ingest, .propose = propose, .reset = reset, .markov = markov, .set_width = setWidth };
+    const vtable_begin: iface.Pass.VTable = .{ .ingest = ingest, .propose = propose, .reset = reset, .markov = markov, .begin = begin, .collect = collect, .arm = arm, .set_width = setWidth };
 
     fn self(p: *anyopaque) *TimedPass {
         return @ptrCast(@alignCast(p));
@@ -193,6 +209,10 @@ pub const TimedPass = struct {
     fn arm(p: *anyopaque, slot: u32, start: u64, rows: u32, sampled: bool) void {
         const t = self(p);
         if (t.inner.vtable.arm) |f| f(t.inner.ptr, slot, start, rows, sampled);
+    }
+
+    fn setWidth(p: *anyopaque, width: u32) void {
+        self(p).inner.setWidth(width);
     }
 
     fn markov(p: *anyopaque) ?@import("draft/dspark.zig").Markov {

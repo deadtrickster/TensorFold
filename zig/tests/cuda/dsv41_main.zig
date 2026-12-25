@@ -14,13 +14,20 @@ const mhcdec = @import("deepseek_v41/mhcdec.zig");
 const mhc_probe = @import("deepseek_v41/mhc_probe.zig");
 const mhc_alloc = @import("deepseek_v41/mhc_alloc_bench.zig");
 const x3gm3_bench = @import("deepseek_v41/x3gm3_bench.zig");
+const x3gm_group = @import("deepseek_v41/x3gm_group.zig");
+const x3gm_fp8_bench = @import("deepseek_v41/x3gm_fp8_bench.zig");
 const combine_add = @import("deepseek_v41/combine_add.zig");
 const stream_rb_bench = @import("deepseek_v41/stream_rb_bench.zig");
+const index_shard_bench = @import("deepseek_v41/index_shard_bench.zig");
 const lin2_bench = @import("deepseek_v41/lin2_bench.zig");
+const switch_bits = @import("deepseek_v41/switch_bits.zig");
+const ix_wp_bits = @import("deepseek_v41/ix_wp_bits.zig");
+const engram_bits = @import("deepseek_v41/engram_bits.zig");
 const scores_b_bench = @import("deepseek_v41/scores_b_bench.zig");
 const x3ld_epi_bench = @import("deepseek_v41/x3ld_epi_bench.zig");
 const topk_b_bench = @import("deepseek_v41/topk_b_bench.zig");
 const release_bench = @import("deepseek_v41/release_bench.zig");
+const router_wide = @import("deepseek_v41/router_wide.zig");
 const router_eps = @import("deepseek_v41/router_eps.zig");
 const topk_keys = @import("deepseek_v41/topk_keys.zig");
 
@@ -35,17 +42,27 @@ const usage =
     \\  exchanges          embedding, Engram and mHC exchanges at worlds 1-4 as threads on this GPU (no fixture)
     \\  attn-heads         decode attention at 24 heads (a partial head tile) against a 32-head launch (no fixture)
     \\  mhc-probe [windows]  the 16-row mHC boundary under cache states, buffer layouts and a cross-stream dependency
-    \\  x3gm3-bench [rows,..] [reps]  x3gm v3 against v2 at the served prefill shapes: bits and time (synthetic data)
+    \\  x3gm3-bench [rows,..] [reps] [half bits]  x3gm v3 against v2 at the served prefill shapes: bits and time (synthetic data)
+    \\  x3gm-group [reps] [k2|mixed] [narrow|wide|gu2]  TF_DSV41_PF_GROUP's experts: members in one pass against each alone, bits and time
+    \\  x3gm-fp8-bench [rows,..] [reps] [half bits|mixed] [uniform|zipf]  a read piece's experts in 16 bits, in 8 as served, asking ahead, at 128 members
     \\  combine-add        routed combine plus shared add: eager/graph bytes, rounding, bounds and time
-    \\  x3ld-epi [rows,..] [reps]  TF_DSV41_X3LD_EPI: fused x3ld + epilogues against the four launches (bits, time)
+    \\  x3ld-epi [rows,..] [reps]  TF_DSV41_X3LD_EPI: fused x3ld + epilogues, all forms, against the four launches (bits, time)
     \\  mhc-alloc [windows]  the 16-row mHC boundary's time with buffers per cuMemAlloc / arena / VMM (TF_DSV41_ARENA)
     \\  stream-rb <aot dir> [--reps N]  _stream_rb2 / _rb4 against _stream (Triton AOT set): bits and time (synthetic)
+    \\  index-shard <aot dir> [reps]  TF_DSV41_INDEX_TP_SHARD: two ranks' shares against the whole selection: bits and time
     \\  lin2 [reps]        TF_DSV41_LIN2's two-tile linears against the originals: bits at 17-32 rows, time (synthetic data)
+    \\  switch-bits <dir> [image ...]  TF_DSV41_LIN2_CLUSTER (1-32 rows) and TF_DSV41_MHC_PROJ_MIN_ROWS on against off on
+    \\                     one layer's real tensors: every output byte; images: kernels built wrong that must be caught
+    \\  ix-wp-bits  TF_DSV41_IX_WP_KERNEL: the search's head weights by our kernel against cuBLASLt's bytes, and both times
+    \\  engram-bits <shard> <offset> [image ...]  TF_DSV41_ENGRAM_X8: engram.wkv (F16 [25600, 6144] at a byte offset) in 8 bits against
+    \\                     the served BF16 GEMM, both ranks' halves: values, output bytes at 1-17 rows, time
     \\  scores-b <aot dir> [--reps N]   _scores_b against _scores (Triton AOT set): bits and time, mixed 131K / short rows
     \\  topk-b <aot dir> [--reps N]     TF_DSV41_INDEX_BOUND's top-k twins (topk_b.cu, _dtopk_b) against topk_cuda.cu /
     \\                                  _dtopk: every output byte and time, mixed 154K / short rows (fatbins + AOT set)
     \\  release-bench [reps] [name]  release projections and experts at the world-4 shapes, 1-2048 rows: GB/s, TFLOPS
     \\  router-eps         the router's weight denominator sum + eps: zero sums at 0 and 1e-20, ordinary bytes equal
+    \\  router-wide <gates> [image ...]  TF_DSV41_ROUTER_WIDE on against off: every byte at 17-2048 rows, then the time; images: the
+    \\                     24-expert tile, and kernels built wrong that must be caught
     \\  topk-keys          the logits top-k against a host sort: fp32, sub-bf16 near ties, bf16 ties, flat bands
     \\  all <fixtures>     every case directory under <fixtures> by its manifest's "kind"
     \\
@@ -81,6 +98,12 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     // Triton AOT kernels only: no fatbins needed
     if (std.mem.eql(u8, cmd, "stream-rb")) return stream_rb_bench.run(gpu, rest);
     if (std.mem.eql(u8, cmd, "scores-b")) return scores_b_bench.run(gpu, rest);
+    if (std.mem.eql(u8, cmd, "ix-wp-bits")) return ix_wp_bits.run(gpu);
+    if (std.mem.eql(u8, cmd, "engram-bits")) {
+        if (rest.len < 2) return error.MissingArgument;
+        return engram_bits.run(gpu, rest[0], rest[1], rest[2..]);
+    }
+    if (std.mem.eql(u8, cmd, "router-wide")) return router_wide.run(gpu, try arg(rest, 0), rest[1..]);
     var k = try dsv41.Kernels.load(gpu.ctx);
     defer k.deinit();
     if (std.mem.eql(u8, cmd, "symbols")) {
@@ -99,9 +122,13 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "kvglue")) return kvglue.run(gpu, &k, try arg(rest, 0));
     if (std.mem.eql(u8, cmd, "mhc-probe")) return mhc_probe.run(gpu, &k, if (rest.len > 0) rest[0] else null);
     if (std.mem.eql(u8, cmd, "mhc-alloc")) return mhc_alloc.run(gpu, &k, if (rest.len > 0) rest[0] else null);
+    if (std.mem.eql(u8, cmd, "switch-bits")) return switch_bits.run(gpu, &k, try arg(rest, 0), rest[1..]);
     if (std.mem.eql(u8, cmd, "lin2")) return lin2_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null);
-    if (std.mem.eql(u8, cmd, "x3gm3-bench")) return x3gm3_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null);
+    if (std.mem.eql(u8, cmd, "x3gm3-bench")) return x3gm3_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null, if (rest.len > 2) rest[2] else null);
+    if (std.mem.eql(u8, cmd, "x3gm-group")) return x3gm_group.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null, if (rest.len > 2) rest[2] else null);
+    if (std.mem.eql(u8, cmd, "x3gm-fp8-bench")) return x3gm_fp8_bench.run(gpu, &k, if (rest.len > 0) rest[0] else null, if (rest.len > 1) rest[1] else null, if (rest.len > 2) rest[2] else null, if (rest.len > 3) rest[3] else null);
     if (std.mem.eql(u8, cmd, "combine-add")) return combine_add.run(gpu, &k);
+    if (std.mem.eql(u8, cmd, "index-shard")) return index_shard_bench.run(gpu, &k, rest);
     if (std.mem.eql(u8, cmd, "topk-b")) return topk_b_bench.run(gpu, &k, rest);
     if (std.mem.eql(u8, cmd, "release-bench")) return release_bench.run(gpu, &k, rest);
     if (std.mem.eql(u8, cmd, "router-eps")) return router_eps.run(gpu, &k);

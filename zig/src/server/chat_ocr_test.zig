@@ -67,7 +67,7 @@ fn parse(a: std.mem.Allocator, text: []const u8) !json.Value {
     };
 }
 
-test "ocr chat: image_bytes: an 11 MiB limit accepts a 10.5 MiB data URL that chat's default refuses in its own words" {
+test "ocr chat: image_bytes: chat and an 11 MiB override accept a 10.5 MiB data URL" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -82,8 +82,8 @@ test "ocr chat: image_bytes: an 11 MiB limit accepts a 10.5 MiB data URL that ch
     const body = try std.fmt.allocPrint(a, "[{{\"role\": \"user\", \"content\": [{{\"type\": \"image_url\", \"image_url\": {{\"url\": \"data:image/jpeg;base64,{s}\"}}}}]}}]", .{encoded});
     const msgs = try parse(a, body);
     const ids = [_]u32{ 1, 9, 2 };
-    try t.expectError(error.Refused, images.expand(v, null, images.MarkText.text(), &cx, msgs, &ids, 0));
-    try t.expectEqualStrings("image data URL exceeds the encoded byte limit", cx.message);
+    const standard = (try images.expand(v, null, images.MarkText.text(), &cx, msgs, &ids, 0)).?;
+    try t.expectEqual(@as(u64, image.len), standard.images[0].hash);
     const x = (try images.expandWith(v, null, images.MarkText.text(), &cx, msgs, &ids, 0, .{ .each = 11 << 20, .total = 11 << 20 }, null)).?;
     try t.expectEqual(@as(u64, image.len), x.images[0].hash);
     // the request's total binds as well: a 10 MiB total refuses the same image under an 11 MiB per-image limit
@@ -91,22 +91,23 @@ test "ocr chat: image_bytes: an 11 MiB limit accepts a 10.5 MiB data URL that ch
     try t.expectEqualStrings("image data URL exceeds the encoded byte limit of 10 MB", cx.message);
 }
 
-test "ocr chat: image_bytes: chat's default limits refuse a request past 20 MB with images.py's words" {
+test "ocr chat: image_bytes: three 7 MiB images fit together under chat's default limits" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var cx: Cx = .{ .a = a };
     var dummy: u8 = 0;
     const v: api.Vision = .{ .ctx = &dummy, .prepare = framed, .image_token = 9, .image_tokens = 64, .max_images = 4 };
-    const image = try a.alloc(u8, 7 << 20); // each under chat's 10 MB; three pass its 20 MB request total
+    const image = try a.alloc(u8, 7 << 20);
     @memset(image, 'a');
     @memcpy(image[0..3], "\xff\xd8\xff");
     const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(image.len));
     _ = std.base64.standard.Encoder.encode(encoded, image);
     const part = try std.fmt.allocPrint(a, "{{\"type\": \"image_url\", \"image_url\": {{\"url\": \"data:image/jpeg;base64,{s}\"}}}}", .{encoded});
     const msgs = try parse(a, try std.fmt.allocPrint(a, "[{{\"role\": \"user\", \"content\": [{s}, {s}, {s}]}}]", .{ part, part, part }));
-    try t.expectError(error.Refused, images.expand(v, null, images.MarkText.text(), &cx, msgs, &[_]u32{ 1, 9, 9, 9, 2 }, 0));
-    try t.expectEqualStrings("the request's images exceed 20 MB encoded", cx.message);
+    const standard = (try images.expand(v, null, images.MarkText.text(), &cx, msgs, &[_]u32{ 1, 9, 9, 9, 2 }, 0)).?;
+    try t.expectEqual(@as(usize, 3), standard.images.len);
+    for (standard.images) |item| try t.expectEqual(@as(u64, image.len), item.hash);
 }
 
 test "ocr chat: frames: one per image part, in part order, null where the family sets none" {
@@ -193,9 +194,11 @@ test "HTTP limits: default image data URL refusal keeps main's full error body" 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const payload = try a.alloc(u8, (30 << 20) + 1);
+    // One byte past the largest accepted base64 payload. Keep this HTTP test below 45 MiB of input.
+    try t.expectEqual(@as(usize, 32 << 20), images.max_image_bytes);
+    const payload = try a.alloc(u8, std.base64.standard.Encoder.calcSize(images.max_image_bytes) + 1);
     @memset(payload, 'x');
-    const url = try std.fmt.allocPrint(a, "data:image/png,{s}", .{payload});
+    const url = try std.fmt.allocPrint(a, "data:image/png;base64,{s}", .{payload});
     const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":" ++
         "[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}", .{url});
 

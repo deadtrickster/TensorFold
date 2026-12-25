@@ -39,6 +39,8 @@ pub const Slot = struct {
     pending: ?struct { start: u64, n: u32 } = null,
     /// CED replay (TF_DSV41_PREFILL=replay): the positions and ids of the stash ring "s.ced.*" (ced.zig)
     ced: ft.Stash = .{},
+    /// the prefill workspace this slot's prompt last ran in, by the number of its taking (forward_prefill_k4.K4.taken); 0: none
+    workspace: u64 = 0,
 };
 
 pub const Forward = struct {
@@ -63,6 +65,8 @@ pub const Forward = struct {
     engram: ?*const eh.Host = null,
     gathered: ?cuda.DeviceBuffer = null,
     rows_stage: [eh.max_layers]hs.Stage = @splat(.{}), // Engram's own pinned staging, one a layer (copies may overlap)
+    /// TF_DSV41_PF_GROUP_SIDE_ENGRAM: a group's later members' (Call.member - 1), so the host fills them ahead of the card
+    rows_stage_more: [@import("block_prefill_group.zig").max_members - 1][eh.max_layers]hs.Stage = @splat(@splat(.{})),
     /// a bf16 [rows, hidden] send buffer for the exchanges whose partial is not bf16 already (embedding, MoE)
     send: ?cuda.DeviceBuffer = null,
     /// the window's token ids (the embedding step reads them; window() copies them into ids_own)
@@ -125,6 +129,8 @@ pub const Forward = struct {
     kv: ?*kvs.Kv = null,
     /// the session store (sessions_gpu.zig): the ids each keep commits, and the operations a follower runs
     sess: ?Sess = null,
+    /// a rewind's first row while it runs (forward_prefill.rewind): the attention windows start there at the earliest
+    window_from: ?u64 = null,
     /// a workstream's plan-link operations (slots.zig 16-19), run by a follower in the leader's order
     ext: ?Ext = null,
     /// rank 0's clean stop of every rank (model.zig: the TP session's announceStop), run by `stop`
@@ -162,6 +168,7 @@ pub const Forward = struct {
         try f.ids_stage.wait();
         try f.uploads.wait();
         for (&f.rows_stage) |*x| try x.wait();
+        for (&f.rows_stage_more) |*m| for (m) |*x| try x.wait();
         if (f.graphed) |g| try g.drain();
     }
     pub fn close(f: *Forward) !void {
@@ -174,6 +181,7 @@ pub const Forward = struct {
         f.ids_stage.close() catch unreachable;
         f.uploads.close() catch unreachable;
         for (&f.rows_stage) |*x| x.close() catch unreachable;
+        for (&f.rows_stage_more) |*m| for (m) |*x| x.close() catch unreachable;
         f.transaction.deinit(f.gpa);
         if (f.graphed) |g| {
             g.deinitAfterDrain();
@@ -211,6 +219,8 @@ pub const Forward = struct {
     pub fn plan(f: *Forward, buckets: []const u32) !buffers.Plan {
         var p: buffers.Plan = .{ .a = f.arena.allocator() };
         for (buckets) |n| try p.add(try f.program(n));
+        if (f.stage_rank == null and !f.front_stage)
+            try @import("block_prefetch.zig").addShortTables(&p, f.arena.allocator(), f.cfg, f.widths, f.opts, try f.backbone(f.arena.allocator()));
         for (buckets) |n| f.planned_rows = @max(f.planned_rows, n);
         return p;
     }
@@ -252,6 +262,11 @@ pub const Forward = struct {
 
     /// The prompt `ids` from the slot's position: segments kept whole, a tail of at most 16 rows as decode windows.
     pub fn prefill(f: *Forward, ids: []const u32) !void {
+        return f.promptAs(op_prefill, ids);
+    }
+
+    /// `prefill` under the operation the followers run it as: op_prefill, or a scored prompt's (forward_score.zig).
+    pub fn promptAs(f: *Forward, op: i64, ids: []const u32) !void {
         if (f.slot.pending != null) return error.BadWindow;
         if (ids.len == 0) return;
         f.gated = false; // prompt segments read their rows on the old path
@@ -263,7 +278,7 @@ pub const Forward = struct {
             var at: usize = 0;
             while (at < ids.len) : (at += frame) {
                 const m = @min(frame, ids.len - at);
-                msg[0] = op_prefill;
+                msg[0] = op;
                 msg[1] = @intCast(ids.len);
                 msg[2] = @intCast(at);
                 for (ids[at .. at + m], msg[3 .. 3 + m]) |t, *y| y.* = t;
@@ -374,8 +389,11 @@ pub const Forward = struct {
     /// Work enqueued from the device pick, on every rank, after the pick's copy back and before the host waits for it.
     pub const AfterPick = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, pick: PickDevice) anyerror!void };
 
+    /// Per-segment sampling parameters propagated symmetrically to both ranks on device-start hooks.
+    pub const SampleInfo = struct { seed: u64 = 0, temperature: f64 = 0.0, top_k: u32 = 0, top_p: f64 = 1.0, min_p: f64 = 0.0 };
+
     /// Work enqueued from sampled device choices (rows [row0, row0 + n) into `chosen` int64 [n]), every rank.
-    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void };
+    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64, s: ?SampleInfo) anyerror!void };
 
     pub fn pickDevice(f: *const Forward) ?PickDevice {
         return f.pick_last;
@@ -481,6 +499,8 @@ pub const Forward = struct {
         save: *const fn (ptr: *anyopaque) anyerror!void,
         /// `ids`: an NVMe entry's ids (the leader's prompt prefix: its tokens are not indexed)
         restore: *const fn (ptr: *anyopaque, id: u32, want: Want, ids: []const i64) anyerror!void,
+        /// a resume inside an entry (TF_DSV41_SESSION_REWIND): `ids` the prompt up to there, always sent
+        rewind: ?*const fn (ptr: *anyopaque, id: u32, want: Want, ids: []const i64) anyerror!void = null,
         /// CED replay's prompt snapshot: an entry at the slot's position, the slot keeps going (sessions_gpu.zig)
         prompt: *const fn (ptr: *anyopaque) anyerror!void,
         /// the slot empty: its pages back, the committed ids cleared
@@ -497,6 +517,7 @@ pub const Forward = struct {
     pub const drop = fwd_follow.drop;
     pub const release = fwd_follow.release;
     pub const sendRestore = fwd_follow.sendRestore;
+    pub const sendRewind = fwd_follow.sendRewind;
     pub const sendSess = fwd_follow.sendSess;
     pub const sendSessAdmit = fwd_follow.sendSessAdmit;
 

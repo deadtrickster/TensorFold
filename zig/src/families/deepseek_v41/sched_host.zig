@@ -28,6 +28,8 @@ pub const SchedHost = struct {
     prefills: kv.progress.Prefills = .{},
     /// the pages the last pool decision wanted (an admission wait's line)
     want: u32 = 0,
+    /// the lane host's writing rounds while a round's pieces run (TF_DSV41_LAYER_TURNS)
+    writers: ?api.Rounds.Turns = null,
     /// this admission pass's refusal words (the lane host sends them after the pass; reset when the next begins)
     said: std.heap.ArenaAllocator,
 
@@ -52,18 +54,27 @@ pub const SchedHost = struct {
         s.rows = @intCast(@import("forward_prefill.zig").segmentRows(gt.f));
         // TF_DSV41_PF_TBO: a round's piece holds a pair of segments (forward_prefill.prompt runs them on two streams)
         if (gt.f.opts.pf_tbo) s.rows *= 2;
+        s.turns = @import("forward_prefill.zig").state(gt.f).turns.on() and gt.rows != null;
+        s.alone_rows = @import("forward_prefill.zig").aloneRows(gt.f);
         s.sessions = gt.sessions != null;
         if (try flag("TF_DSV41_PIECES_FLOOR")) try s.withFloorFromEnv();
         return s;
     }
 
     pub fn rounds(h: *SchedHost) api.Rounds {
-        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after } };
+        return .{ .ctx = h, .vtable = if (h.p.s.turns) &turned else &uncut };
     }
+
+    const uncut: api.Rounds.VTable = .{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync, .rest = rest };
+    const turned: api.Rounds.VTable = blk: {
+        var v = uncut;
+        v.turns = turnsFn;
+        break :blk v;
+    };
 
     pub fn describe(h: *const SchedHost, buf: []u8) []const u8 {
         const s = h.p.s;
-        return std.fmt.bufPrint(buf, "prompts in pieces of {d} rows between decode rounds (short {d}, share {d}, long > {d} tokens {d} at a time{s})", .{ s.rows, s.short, s.share, s.long_prompt, s.concurrent, if (s.floor != null) ", memory floor and adaptive rows" else "" }) catch "prompts in pieces";
+        return std.fmt.bufPrint(buf, "prompts in pieces of {d} rows between decode rounds (short {d}, share {d}, long > {d} tokens {d} at a time{s}{s}{s})", .{ s.rows, s.short, s.share, s.long_prompt, s.concurrent, if (s.floor != null) ", memory floor and adaptive rows" else "", if (s.ending_first) ", a prompt that can end in a round reads first" else "", if (s.alone_rows > 0 and s.company_rows > 0) ", groups of half the size for a while after company" else "" }) catch "prompts in pieces";
     }
 
     fn self(ctx: *anyopaque) *SchedHost {
@@ -148,7 +159,12 @@ pub const SchedHost = struct {
         const h = self(ctx);
         std.debug.assert(key == h.cur.key);
         const ss = h.gt.sessions.?;
-        const x = try ss.find(h.cur.prompt);
+        if (h.cur.scored) return .{ .hit = null, .miss = .{} }; // every row is scored: the prompt runs from row 0
+        // an image prompt looks up as its target resumes it (target.zig `begin`): by its pictures' key, or its text
+        var vplan = try kv.vision_pieces.Plan.init(h.gpa, h.cur.prompt, h.cur.images, h.cur.cache_key, .{ .model = false });
+        defer vplan.deinit(h.gpa);
+        // an entry ending strictly inside one of this prompt's images is passed over (vision_pieces.findOutside)
+        const x = try ss.find(vplan.probe(h.cur.prompt), vplan.spans);
         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
     }
 
@@ -168,6 +184,14 @@ pub const SchedHost = struct {
         h.spills_due = true;
     }
 
+    /// The last request left and no round comes. A prompt that left before its end still holds the prefill workspace (1.5 GiB
+    /// with TF_DSV41_PF_GROUP): its slot is emptied now, by the operations `admitted` would send. Else the slots wait for it.
+    fn rest(ctx: *anyopaque) void {
+        const h = self(ctx);
+        const ws = &@import("forward_prefill.zig").state(h.gt.f).k4ws;
+        if (ws.buf != null and !ws.kept) h.gt.settleReleases();
+    }
+
     fn arm(ctx: *anyopaque, key: usize) void {
         const h = self(ctx);
         const a = h.admits.get(key) orelse return;
@@ -179,6 +203,7 @@ pub const SchedHost = struct {
     fn began(ctx: *anyopaque, key: usize, damaged: bool) void {
         const h = self(ctx);
         _ = h.admits.remove(key);
+        h.p.setCuts(key, h.gt.takeBegunCuts());
         if (damaged) h.p.damaged(key);
     }
 
@@ -202,7 +227,33 @@ pub const SchedHost = struct {
     }
 
     fn after(ctx: *anyopaque, piece_s: f64, decode_s: f64) void {
-        self(ctx).p.after(piece_s, decode_s);
+        const h = self(ctx);
+        h.p.after(piece_s, decode_s);
+        // rank 0's launches run ahead of its card by a part of a group; a failure is told again by the next piece
+        if (h.p.watchful()) h.gt.f.runner.stream.synchronize() catch |e| std.log.warn("round sync failed: {t}", .{e});
+    }
+
+    /// The lane host lends its writing rounds for a round's pieces, or takes them back.
+    fn turnsFn(ctx: *anyopaque, t: ?api.Rounds.Turns) void {
+        const h = self(ctx);
+        h.writers = t;
+        @import("forward_prefill.zig").state(h.gt.f).turns.lead = if (t != null) .{ .ctx = h, .run = turn } else null;
+    }
+
+    /// A cut in a piece (turns.zig): the slice is owed at the writers' share, and whole rounds run until it is paid.
+    /// Then the reading slot is current again on every rank. False: nobody writes any more.
+    fn turn(ctx: *anyopaque, slice_ns: u64) anyerror!bool {
+        const h = self(ctx);
+        const w = h.writers orelse return error.BadWindow;
+        const more = h.p.turn(@as(f64, @floatFromInt(slice_ns)) / 1e9, w);
+        try w.settle(w.ctx);
+        return more;
+    }
+
+    /// Rank 0 waits for the piece's GPU work (all ranks run the leader's plan in the same order).
+    fn sync(ctx: *anyopaque) anyerror!void {
+        const h = self(ctx);
+        try h.gt.f.runner.stream.synchronize();
     }
 };
 

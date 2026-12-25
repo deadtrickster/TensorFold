@@ -6,13 +6,19 @@ test {
     _ = @import("engram_shared_test.zig");
     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_rows_test.zig");
     if (@import("builtin").os.tag == .macos) _ = @import("engram_rows_darwin_test.zig");
-    if (@import("builtin").os.tag == .linux) _ = @import("engram_dio_test.zig");
+    if (@import("builtin").os.tag == .linux) {
+        _ = @import("engram_dio_test.zig");
+        _ = @import("engram_link.zig");
+        _ = @import("engram_remote_test.zig");
+        _ = @import("engram_inplace_test.zig");
+    }
     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_pack_test.zig");
     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_manifest_test.zig");
     std.testing.refAllDecls(@import("engram_rows.zig").Rows);
     std.testing.refAllDecls(@import("phases.zig"));
     _ = @import("engram_boundary_test.zig");
     _ = @import("engram_start_test.zig");
+    if (@import("builtin").os.tag == .linux) _ = @import("engram_cpu.zig");
     _ = @import("engram_recovery_test.zig");
     _ = @import("ced.zig");
     _ = @import("suffix_test.zig");

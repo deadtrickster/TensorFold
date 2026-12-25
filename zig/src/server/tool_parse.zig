@@ -210,6 +210,43 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
     };
 }
 
+pub const Suppressed = struct {
+    content: []const u8,
+    suppressed: usize = 0,
+    incomplete: usize = 0,
+};
+
+fn hasDsmlInvoke(text: []const u8) bool {
+    if (tool_dsml.openedBy(text) == null) return false;
+    return std.mem.indexOf(u8, text, "<｜DSML｜invoke") != null or
+        std.mem.indexOf(u8, text, "<｜DSML｜ invoke") != null;
+}
+
+/// Strips complete tool-call envelopes and truncated DSML invoke blocks under tool_choice "none" (#296).
+/// Code spans and bare non-invoke openers stay untouched as prose.
+pub fn stripSuppressed(a: Allocator, text: []const u8) Allocator.Error!Suppressed {
+    const envs = try envelopes(a, text);
+    if (envs.len == 0) return .{ .content = text };
+    var residue: std.ArrayList(u8) = .empty;
+    var cursor: usize = 0;
+    var suppressed: usize = 0;
+    var incomplete: usize = 0;
+    for (envs) |env| {
+        try residue.appendSlice(a, text[cursor..env.start]);
+        cursor = env.end;
+        if (env.complete) {
+            suppressed += 1;
+        } else if (hasDsmlInvoke(env.payload)) {
+            incomplete += 1;
+        } else {
+            try residue.appendSlice(a, text[env.start..env.end]);
+        }
+    }
+    try residue.appendSlice(a, text[cursor..]);
+    if (suppressed == 0 and incomplete == 0) return .{ .content = text };
+    return .{ .content = strip(residue.items), .suppressed = suppressed, .incomplete = incomplete };
+}
+
 /// Keeps one unoffered name as the model wrote it: once, eight names at most, 64 UTF-8 bytes each.
 fn keepName(a: Allocator, names: *std.ArrayList([]const u8), raw: []const u8) Allocator.Error!void {
     var end = @min(raw.len, 64);

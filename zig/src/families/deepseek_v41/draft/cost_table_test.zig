@@ -290,3 +290,42 @@ test "a stored table whose pass is implausible against its rows is never read ba
     try t_.expectEqual(calib_env.Source.measure, got.source); // measured again, not the stored 105 ms
     try t_.expectError(error.ImplausibleCosts, calib_env.load(gpa, io, .{ .mode = "cached", .file = path }, want, 64));
 }
+
+/// Two Sparks, 2026-12-23, rank 0, MEASURED: check pass 1-8 rows and the draft pass by width; one and two replies.
+fn sparkTable(verify: *[8]f64) costs_mod.Costs {
+    verify.* = .{ 22.73, 27.48, 29.69, 33.76, 36.88, 39.07, 40.95, 44.14 };
+    var c: costs_mod.Costs = .{ .verify = verify, .draft = 3.147, .slot = 4.68 };
+    c.draft_by_w[3] = .{ 3.147, 3.784, 4.499, 4.873 };
+    c.draft_by_w[5] = .{ 3.599, 4.723, 0.0, 0.0 };
+    return c;
+}
+
+/// The width of the round after `rounds`, each the chances a slot's drafts had, with `n` replies alike.
+fn widthAfter(set: depth.Settings, n: usize, rounds: []const []const f64) !u32 {
+    var v: [8]f64 = undefined;
+    var d = try depth.Depth.init(gpa, sparkTable(&v), 5, set);
+    defer d.deinit();
+    const ids = [_]u32{ 0, 1, 2, 3 };
+    for (rounds) |q| for (ids[0..n]) |sl| {
+        _ = try d.choose(sl, q, q.len, n == 1, 7);
+    };
+    return d.chooseDraftWidth(ids[0..n], &[_]bool{ true, true, true, true }, 3, 5, 3);
+}
+
+test "TF_DSV41_DSPARK_WIDE_UPTO: that many replies always draft the whole block, more are priced as before" {
+    // Every other round is near certain. There five beat three: 1 + .99 + .98 + .97 + .96 + .95 = 5.85 tokens for 39.07 + 3.60 ms
+    // against 3.94 for 33.76 + 3.15, 0.137 a ms against 0.107. The averages the price uses do not show it.
+    const sure = [_]f64{ 0.99, 0.99, 0.99 };
+    const unsure = [_]f64{ 0.40, 0.35, 0.30 };
+    const mixed = [_][]const f64{ &sure, &unsure, &sure, &unsure, &sure, &unsure };
+    const today: depth.Settings = .{ .joint = 2, .narrow_width = 3, .w2_on = false };
+    for (1..5) |n| try t_.expectEqual(@as(u32, 3), try widthAfter(today, n, &mixed));
+    for (1..3) |upto| { // three replies have no price for five guesses, the setting refuses 3
+        var set = today;
+        set.wide_upto = @intCast(upto);
+        for (1..5) |n| try t_.expectEqual(@as(u32, if (n <= upto) 5 else 3), try widthAfter(set, n, &mixed));
+        for (1..5) |n| try t_.expectEqual(@as(u32, if (n <= upto) 5 else 3), try widthAfter(set, n, &.{})); // the first round
+        set.force_w = 3; // the test switch still rules
+        try t_.expectEqual(@as(u32, 3), try widthAfter(set, 1, &mixed));
+    }
+}

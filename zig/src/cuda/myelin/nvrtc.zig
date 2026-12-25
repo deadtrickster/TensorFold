@@ -196,7 +196,9 @@ test "nvrtc mock compiles CUDA source to PTX and captures error logs fail-closed
 
 test "nvrtc compiles a candidate with IEEE subnormals, division and square root, never fast math" {
     const Rec = struct {
-        var seen: [8][]const u8 = undefined;
+        // The architecture option points into compileToPtx's stack frame.
+        var storage: [8][64]u8 = undefined;
+        var seen: [storage.len][]const u8 = undefined;
         var count: usize = 0;
         fn ver(ma: *c_int, mi: *c_int) callconv(.c) Result {
             ma.* = 13;
@@ -212,7 +214,12 @@ test "nvrtc compiles a candidate with IEEE subnormals, division and square root,
         }
         fn compile(_: Program, n: c_int, opts: ?[*]const [*:0]const u8) callconv(.c) Result {
             count = @intCast(n);
-            for (0..count) |i| seen[i] = std.mem.span(opts.?[i]);
+            for (0..count) |i| {
+                const option = std.mem.span(opts.?[i]);
+                const copy = storage[i][0..option.len];
+                @memcpy(copy, option);
+                seen[i] = copy;
+            }
             return success;
         }
         fn logSz(_: Program, sz: *usize) callconv(.c) Result {

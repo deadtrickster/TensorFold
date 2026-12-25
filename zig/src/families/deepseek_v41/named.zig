@@ -70,8 +70,10 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "attn.compressor.wgate.weight", Rule{ .name = "attn.comp_wgate.plain", .out = .f32_via_bf16 } },
     .{ "attn.indexer.wk.weight", Rule{ .name = "attn.ix_wk.plain", .out = .f32_via_bf16 } },
     .{ "attn.indexer.wq_b.weight", Rule{ .name = "attn.ix_wq_b.plain", .out = .f32_via_bf16 } },
+    .{ "engram.wkv.weight", Rule{ .name = "engram.wkv.plain", .out = .f32_via_bf16 } },
     .{ "ffn.gate.weight", Rule{ .name = "moe.gate", .out = .bf16 } },
     .{ "ffn.gate.bias", Rule{ .name = "moe.bias", .out = .f32 } },
+    .{ "ffn.gate.bias_vl", Rule{ .name = "moe.bias_vl", .out = .f32 } },
     .{ "engram.q_weight", Rule{ .name = "engram.qk", .out = .qk } },
     .{ "engram.k_weight", Rule{ .name = "engram.qk", .out = .qk } },
 });
@@ -420,6 +422,45 @@ test "an F16 router bias and confidence head reach the forward as exactly widene
     for (b.out.items) |n| {
         try testing.expectEqual(Kind.f32, n.kind);
         for (values, 0..) |v, i| try testing.expectEqual(@as(u32, @bitCast(@as(f32, v))), std.mem.readInt(u32, n.bytes[4 * i ..][0..4], .little));
+    }
+}
+
+test "TF_DSV41_NON_BOS_GUARD: the doubled bias of a pack with DeepSeek's own F32 bias, and of one that rounded it to F16" {
+    const guarded = @import("cuda_non_bos_guard.zig");
+    const a = testing.allocator;
+    // no 16-bit float holds these: 1/3 + i/1000 as a 32-bit one
+    var values: [384]f32 = undefined;
+    for (&values, 0..) |*v, i| v.* = 1.0 / 3.0 + @as(f32, @floatFromInt(i)) / 1000.0;
+    for ([_][]const u8{ "F32", "F16" }) |dtype| {
+        const wide = std.mem.eql(u8, dtype, "F32");
+        const size: usize = if (wide) 4 else 2;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const data = try @import("pack.zig").image(a, &.{.{ .name = "b", .dtype = dtype, .shape = &.{values.len} }});
+        defer a.free(data);
+        const body = data[data.len - size * values.len ..];
+        for (values, 0..) |v, i| if (wide) std.mem.writeInt(u32, body[4 * i ..][0..4], @bitCast(v), .little) else std.mem.writeInt(u16, body[2 * i ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = data });
+        const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+        defer a.free(dir);
+        var p = try Pack.open(a, testing.io, dir);
+        defer p.deinit();
+        var b: Builder = .{ .gpa = a, .io = testing.io, .pack = &p };
+        defer b.deinit();
+        var none: ?[]f32 = null;
+        try b.native("L35.moe.bias", rules.get("ffn.gate.bias").?, .{ .name = "b", .info = p.get("b").?, .slice = .whole, .bytes = size * values.len }, 0, 1, null, &none);
+        try testing.expectEqual(@as(usize, 384 * 4), b.out.items[0].bytes.len);
+        var image: [2 * 384]f32 align(16) = undefined;
+        var key: [96]u8 = undefined;
+        const pair = (try guarded.bias(b.out.items[0], &image, &key)).?;
+        try testing.expectEqualStrings("L35.moe.bias.non_bos", pair.name);
+        try testing.expectEqual(@as(usize, 2 * 384 * 4), pair.bytes.len);
+        for (values, 0..) |v, i| {
+            const own: f32 = if (wide) v else @as(f16, @floatCast(v));
+            try testing.expectEqual(own, image[i]); // position 0's row: every expert as the pack has it
+            const shut = i == 282 or i == 316 or i == 364; // layer 35's three
+            try testing.expectEqual(if (shut) @as(f32, -10000) else own, image[384 + i]);
+        }
     }
 }
 

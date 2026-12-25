@@ -180,6 +180,66 @@ pub fn join(e: *Emitter) void {
     e.br_side = false;
 }
 
+/// Side mark: a layer's new keys are up (`first` in `attention`); the prefill's marks are of other programs.
+const keys_mark = 1;
+
+/// The indexer's head weights (a bf16 GEMV over the normed input).
+fn headWeights(e: *Emitter, L: u32, x: Arg, iw: Arg) !void {
+    const IH: i64 = e.cfg.index_heads;
+    const D: i64 = e.cfg.hidden;
+    try e.ext("tf_dsv41_plain_bf16.gemm", &.{
+        x,
+        try e.weight("L{d}.attn.ix_wp", .{L}, .bf16, &.{ IH, D }),
+        iw,
+        .{ .i = e.n },
+        .{ .i = IH },
+        .{ .i = D },
+        .{ .i = D },
+        .{ .i = IH },
+    });
+}
+
+/// The compressor's pooled rows, normed.
+fn pooled(e: *Emitter, L: u32, comp: Arg, lat: Arg, cw: i64, ratio: i64) !void {
+    const n = e.n;
+    const hd: i64 = e.cfg.head_dim;
+    try e.triton("_pool_norm", .{ n, 1, 1 }, &.{
+        .{ .name = "BUF", .arg = comp },                                                  .{ .name = "b_stride", .arg = .{ .i = cw } },
+        .{ .name = "W", .arg = try e.weight("L{d}.attn.comp_norm", .{L}, .f32, &.{hd}) }, .{ .name = "LAT", .arg = lat },
+        .{ .name = "POS", .arg = try e.pos() },                                           .{ .name = "n", .arg = .{ .i = n } },
+        .{ .name = "EPS", .arg = .{ .f = dec(e.cfg.eps) } },                              .{ .name = "RATIO", .arg = .{ .i = ratio } },
+        .{ .name = "SL", .arg = .none },                                                  .{ .name = "PREV", .arg = .none },
+        .{ .name = "OFF", .arg = .{ .i = if (ratio == 2) 1 else 0 } },                    .{ .name = "ROWS", .arg = .{ .b = false } },
+        .{ .name = "PDL", .arg = .{ .b = false } },                                       .{ .name = "CARRY", .arg = if (ratio == 2) try e.buf("s.L{d}.carry", .{L}, .f32, &.{ 1, cw }) else .none },
+        .{ .name = "c_stride", .arg = .{ .i = if (ratio == 2) cw else 0 } },              .{ .name = "SPLIT", .arg = .{ .b = ratio == 2 } },
+    });
+}
+
+/// The indexer's keys from the pooled rows; `mark`: `keys_mark` behind them.
+fn newKeys(e: *Emitter, L: u32, lat: Arg, ratio: i64, mark: bool) !void {
+    const n = e.n;
+    const hd: i64 = e.cfg.head_dim;
+    const ID: i64 = e.cfg.index_dim;
+    const kp = try e.buf("L.ix_k", .{}, .bf16, &.{ n, ID });
+    const ix_wk = try e.fmt("L{d}.attn.ix_wk", .{L});
+    if (e.w.plain(ix_wk))
+        try e.plain(.{ .w = ix_wk, .x = lat, .y = kp, .k = @intCast(hd), .n = @intCast(ID) })
+    else
+        try e.upstream(ix_wk, lat, hd, ID, kp);
+    const kpg = try e.paging(ratio, false);
+    if (mark) e.br_mark = keys_mark;
+    try e.triton("_index_k", .{ n, 1, 1 }, &.{
+        .{ .name = "KP", .arg = kp },                                                    .{ .name = "k_stride", .arg = .{ .i = ID } },
+        .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_knorm", .{L}, .f32, &.{ID}) }, .{ .name = "CS", .arg = try e.ropeTable() },
+        .{ .name = "cs_stride", .arg = .{ .i = 64 } },                                   .{ .name = "IK", .arg = try e.indexKeys(L) },
+        .{ .name = "POS", .arg = try e.pos() },                                          .{ .name = "EPS", .arg = .{ .f = dec(e.cfg.eps) } },
+        .{ .name = "RATIO", .arg = .{ .i = ratio } },                                    .{ .name = "PT", .arg = kpg.pt },
+        .{ .name = "PSH", .arg = .{ .i = kpg.psh } },                                    .{ .name = "KFP8", .arg = .{ .b = true } },
+        .{ .name = "SL", .arg = .none },                                                 .{ .name = "PTS", .arg = .{ .i = 0 } },
+        .{ .name = "ROWS", .arg = .{ .b = false } },                                     .{ .name = "PDL", .arg = .{ .b = false } },
+    });
+}
+
 pub fn attention(e: *Emitter, L: u32) !void {
     const n = e.n;
     const D: i64 = e.cfg.hidden;
@@ -189,21 +249,19 @@ pub fn attention(e: *Emitter, L: u32) !void {
     const H: i64 = try e.rankHeads();
     const hd: i64 = e.cfg.head_dim;
     const IH: i64 = e.cfg.index_heads;
-    const ID: i64 = e.cfg.index_dim;
     const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
     const indexer = md == .full or md == .reindex;
     const own_kv = md == .full;
+    const idx_ratio: i64 = if (md == .reindex) e.cfg.compressRatio(kv_src.?) else ratio;
+    const skip_index = e.skipIndexFor(L);
     // the indexer's head weights (a bf16 GEMV over the normed input)
     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
+    // TF_DSV41_SEARCH_FIRST, a layer with new keys: fork, side compressor and keys, main x group and query; fork, side search,
+    // main q group and stores; join. The keys and the query need nothing of each other, the search needs both
+    const first = e.o.search_first and own_kv and e.branching();
     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
-    if (indexer) e.fork();
-    if (indexer) try e.triton("_plain", .{ n, IH, 1 }, &.{
-        .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
-        .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
-        .{ .name = "OUT", .arg = iw },                                                     .{ .name = "K", .arg = .{ .i = D } },
-        .{ .name = "N", .arg = .{ .i = IH } },                                             .{ .name = "BK", .arg = .{ .i = 256 } },
-        .{ .name = "PDL", .arg = .{ .b = false } },                                        .{ .name = "BF16", .arg = .{ .b = true } },
-    });
+    if (indexer and !skip_index and !first) e.fork();
+    if (indexer and !skip_index and !first) try headWeights(e, L, x, iw);
     e.onMain();
     // x group: wq_a, wkv (+ the compressor's on a KV source)
     const xg = try e.xGroup(L);
@@ -212,9 +270,23 @@ pub fn attention(e: *Emitter, L: u32) !void {
     const cw: i64 = if (ratio == 2) 2 * hd else hd;
     // a KV source's compressor projection outlives its layer: keep() carries the accepted row (ratio 2)
     const comp = if (ratio == 2) try e.buf("w.L{d}.comp", .{L}, .bf16, &.{ n, cw }) else try e.buf("L.comp", .{}, .bf16, &.{ n, cw });
+    const early_on = indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows);
+    const lat = try e.buf("L.lat", .{}, .bf16, &.{ n, hd });
+    if (first) {
+        e.fork();
+        for (xg.ws[2..], xg.ns[2..], 0..) |w, k, i| {
+            if (!e.w.plain(w)) return error.SearchFirstNeedsFloatCompressor; // fused with wq_a it cannot leave main
+            try e.plain(.{ .w = w, .x = x, .k = @intCast(D), .n = @intCast(k), .y = comp, .col = if (i == 1) @intCast(hd) else 0 });
+        }
+        try pooled(e, L, comp, lat, cw, ratio);
+        if (early_on) try e.kvStore(lat, L, ratio); // the early exchange reads the pool on the side stream
+        try newKeys(e, L, lat, ratio, true);
+        e.onMain();
+    }
     var ps: [4]Proj = undefined;
     var fused_n: usize = 0;
     for (xg.ws, 0..) |w, i| {
+        if (first and i >= 2) break;
         const p: Proj = .{ .w = w, .x = x, .k = @intCast(D), .n = @intCast(xg.ns[i]), .y = switch (i) {
             0 => qa,
             1 => kv,
@@ -249,41 +321,27 @@ pub fn attention(e: *Emitter, L: u32) !void {
         try e.swaStore(L, kv, kvn); // `r1` (RMS_FOLD): its kv_norm with it, on the side
         e.onMain();
     }
-    if (indexer) e.fork();
-    if (own_kv) {
-        // the compressor: pooled rows, normed, into the pool; the indexer's keys from the same rows
-        const lat = try e.buf("L.lat", .{}, .bf16, &.{ n, hd });
-        try e.triton("_pool_norm", .{ n, 1, 1 }, &.{
-            .{ .name = "BUF", .arg = comp },                                                  .{ .name = "b_stride", .arg = .{ .i = cw } },
-            .{ .name = "W", .arg = try e.weight("L{d}.attn.comp_norm", .{L}, .f32, &.{hd}) }, .{ .name = "LAT", .arg = lat },
-            .{ .name = "POS", .arg = try e.pos() },                                           .{ .name = "n", .arg = .{ .i = n } },
-            .{ .name = "EPS", .arg = .{ .f = dec(e.cfg.eps) } },                              .{ .name = "RATIO", .arg = .{ .i = ratio } },
-            .{ .name = "SL", .arg = .none },                                                  .{ .name = "PREV", .arg = .none },
-            .{ .name = "OFF", .arg = .{ .i = if (ratio == 2) 1 else 0 } },                    .{ .name = "ROWS", .arg = .{ .b = false } },
-            .{ .name = "PDL", .arg = .{ .b = false } },                                       .{ .name = "CARRY", .arg = if (ratio == 2) try e.buf("s.L{d}.carry", .{L}, .f32, &.{ 1, cw }) else .none },
-            .{ .name = "c_stride", .arg = .{ .i = if (ratio == 2) cw else 0 } },              .{ .name = "SPLIT", .arg = .{ .b = ratio == 2 } },
-        });
-        try e.kvStore(lat, L, ratio);
-        const kp = try e.buf("L.ix_k", .{}, .bf16, &.{ n, ID });
-        const ix_wk = try e.fmt("L{d}.attn.ix_wk", .{L});
-        if (e.w.plain(ix_wk))
-            try e.plain(.{ .w = ix_wk, .x = lat, .y = kp, .k = @intCast(hd), .n = @intCast(ID) })
-        else
-            try e.upstream(ix_wk, lat, hd, ID, kp);
-        const kpg = try e.paging(ratio, false);
-        try e.triton("_index_k", .{ n, 1, 1 }, &.{
-            .{ .name = "KP", .arg = kp },                                                    .{ .name = "k_stride", .arg = .{ .i = ID } },
-            .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_knorm", .{L}, .f32, &.{ID}) }, .{ .name = "CS", .arg = try e.ropeTable() },
-            .{ .name = "cs_stride", .arg = .{ .i = 64 } },                                   .{ .name = "IK", .arg = try e.indexKeys(L) },
-            .{ .name = "POS", .arg = try e.pos() },                                          .{ .name = "EPS", .arg = .{ .f = dec(e.cfg.eps) } },
-            .{ .name = "RATIO", .arg = .{ .i = ratio } },                                    .{ .name = "PT", .arg = kpg.pt },
-            .{ .name = "PSH", .arg = .{ .i = kpg.psh } },                                    .{ .name = "KFP8", .arg = .{ .b = true } },
-            .{ .name = "SL", .arg = .none },                                                 .{ .name = "PTS", .arg = .{ .i = 0 } },
-            .{ .name = "ROWS", .arg = .{ .b = false } },                                     .{ .name = "PDL", .arg = .{ .b = false } },
-        });
+    if (first and !skip_index) {
+        try e.indexQuery(L, if (e.o.r1) qa else qn, qnorm);
+        try headWeights(e, L, x, iw);
     }
-    if (indexer) try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
-    const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
+    if (indexer) e.fork();
+    if (own_kv and !first) {
+        // the compressor: pooled rows, normed, into the pool; the indexer's keys from the same rows
+        try pooled(e, L, comp, lat, cw, ratio);
+        try e.kvStore(lat, L, ratio);
+        try newKeys(e, L, lat, ratio, false);
+    }
+    if (indexer) {
+        if (skip_index) {
+            const sel = try e.selection(L);
+            try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
+        } else {
+            if (!first) try e.indexQuery(L, if (e.o.r1) qa else qn, qnorm);
+            try e.index(L, iw);
+        }
+    }
+    const early: ?Received = if (early_on)
         try e.exchange(kv_src.?, e.cfg.compressRatio(kv_src.?), (try e.selection(L))[0])
     else
         null;
@@ -294,6 +352,10 @@ pub fn attention(e: *Emitter, L: u32) !void {
     try e.prefetchO(L);
     if (!e.o.r1) try e.rope(q, H, hd, hd - 64); // `r1` (ATTN_ROPE): the attention kernel rotates q as it loads it
     if (indexer) try e.swaStore(L, kv, kvn);
+    if (first and !early_on) {
+        e.br_wait = keys_mark; // the pooled rows are up; the search itself still runs
+        try e.kvStore(lat, L, ratio);
+    }
     e.join(); // the attention core reads both streams' values
     // attention over the SWA ring and (a compressed layer) the source's pool at the source's selection
     const o = try e.buf("L.o", .{}, .bf16, &.{ n, H, hd });
@@ -332,28 +394,72 @@ pub fn attention(e: *Emitter, L: u32) !void {
         try e.buf("s.attn.po", .{}, .f32, &.{rows_scr * 512}),               try e.buf("s.attn.pm", .{}, .f32, &.{rows_scr}), try e.buf("s.attn.pl", .{}, .f32, &.{rows_scr}), o,                 try e.buf("s.attn.ticket", .{}, .i32, &.{e.ticketLen()}), .{ .i = 2 * @as(i64, e.cfg.window) },              .{ .i = apg.psh },
         .{ .i = 0 },                                                         .{ .i = 4 },
     });
-    if (e.o.r1) {
-        // ATTN_SPLIT 4 (a cluster of 4 a chunk up to ATTN_SPLIT_ROWS = 2 rows, 1 above) and ATTN_ROPE
-        const last = &e.out.items[e.out.items.len - 1];
-        const more = try e.a.alloc(calls.Named, last.args.len + 2);
-        @memcpy(more[0..last.args.len], last.args);
-        more[last.args.len] = .{ .arg = .{ .i = attnSplit(n) } };
-        more[last.args.len + 1] = .{ .arg = .{ .i = 1 } };
-        last.args = more;
-    } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = 0 }, .{ .i = 0 } });
-    // o: wo_a's groups over the heads' columns, then wo_b (this rank's partial)
+    // o: wo_a's groups over the heads' columns; check if we can fuse merge_cols -> L.o.xh directly
     const g: usize = try e.rankGroups();
     const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
-    const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, @as(i64, @intCast(g)) * e.cfg.o_lora });
-    var po: [8]Proj = undefined;
-    for (po[0..g], 0..) |*p, i| p.* = .{
-        .w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i }),
-        .x = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ H * hd, 1 }, @as(i64, @intCast(i)) * gk * 2),
-        .y = oa,
-        .col = i * e.cfg.o_lora,
-        .k = @intCast(gk),
-        .n = e.cfg.o_lora,
-    };
-    try e.fused("o", po[0..g]);
-    try e.fused("wo_b", &.{.{ .w = try e.fmt("L{d}.attn.wo_b", .{L}), .x = oa, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }});
+    const wob_w = try e.fmt("L{d}.attn.wo_b", .{L});
+    const wob_k: i64 = @as(i64, @intCast(g)) * e.cfg.o_lora;
+    var woa_all_exl3 = e.o.r1 and e.o.format != .release_fp8 and !e.w.plain(wob_w) and block.Emitter.attnFuseWoaEnabled() and g <= 8 and @rem(H, @as(i64, @intCast(g))) == 0;
+    if (woa_all_exl3) {
+        for (0..g) |i| {
+            const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
+            if (e.w.plain(wn)) {
+                woa_all_exl3 = false;
+                break;
+            }
+        }
+    }
+    const o_xh: ?Arg = if (woa_all_exl3) try e.buf("L.o.xh", .{}, .f16, &.{n * H * hd}) else null;
+    if (e.o.r1) {
+        // ATTN_SPLIT + ATTN_ROPE (+ optional fused merge_cols -> wo_a.xh)
+        const last = &e.out.items[e.out.items.len - 1];
+        const extra: usize = if (o_xh != null) 5 else 2;
+        const more = try e.a.alloc(calls.Named, last.args.len + extra);
+        @memcpy(more[0..last.args.len], last.args);
+        more[last.args.len] = .{ .arg = .{ .i = block.Emitter.attnSplitFor(n, ratio == 0) } };
+        more[last.args.len + 1] = .{ .arg = .{ .i = 1 } };
+        if (o_xh) |xh| {
+            const suh_list = try e.a.alloc(Arg, g);
+            for (0..g) |i| {
+                const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
+                suh_list[i] = try e.weight("{s}.suh", .{wn}, .f16, &.{gk});
+            }
+            more[last.args.len + 2] = .{ .arg = xh };
+            more[last.args.len + 3] = .{ .arg = .{ .list = suh_list } };
+            more[last.args.len + 4] = .{ .arg = .{ .i = @divExact(H, @as(i64, @intCast(g))) } };
+        }
+        last.args = more;
+    } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = 0 }, .{ .i = 0 } });
+    if (e.o.format != .release_fp8 and !e.w.plain(wob_w)) {
+        const wob_xh = try e.buf("L.wo_b.xh", .{}, .f16, &.{ n, wob_k });
+        var po: [8]Proj = undefined;
+        for (po[0..g], 0..) |*p, i| p.* = .{
+            .w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i }),
+            .x = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ H * hd, 1 }, @as(i64, @intCast(i)) * gk * 2),
+            .y = wob_xh,
+            .col = i * e.cfg.o_lora,
+            .k = @intCast(gk),
+            .n = e.cfg.o_lora,
+        };
+        const wob_suh = try e.weight("{s}.suh", .{wob_w}, .f16, &.{wob_k});
+        if (o_xh) |xh| {
+            try e.fusedPreRotatedRotOut("o", po[0..g], xh, wob_suh);
+        } else {
+            try e.fusedRotOut("o", po[0..g], wob_suh);
+        }
+        try e.fusedPreRotated("wo_b", &.{.{ .w = wob_w, .x = wob_xh, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }}, wob_xh);
+    } else {
+        const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, wob_k });
+        var po: [8]Proj = undefined;
+        for (po[0..g], 0..) |*p, i| p.* = .{
+            .w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i }),
+            .x = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ H * hd, 1 }, @as(i64, @intCast(i)) * gk * 2),
+            .y = oa,
+            .col = i * e.cfg.o_lora,
+            .k = @intCast(gk),
+            .n = e.cfg.o_lora,
+        };
+        try e.fused("o", po[0..g]);
+        try e.fused("wo_b", &.{.{ .w = wob_w, .x = oa, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }});
+    }
 }

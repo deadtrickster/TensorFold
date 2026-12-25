@@ -37,7 +37,10 @@ pub const Input = struct {
     /// The server's own request (a compaction summary, a lesson's wordings): it never takes --instruct-sampling's set.
     own: bool = false,
     messages: Value = .{ .array = &.{} },
+    /// Tools allowed to be called in the reply (empty when tool_choice is "none").
     tools: []const Value = &.{},
+    /// Tools rendered into the prompt; when null, falls back to ``tools`` (set on ``tool_choice: "none"`` to preserve prefix cache).
+    prompt_tools: ?[]const Value = null,
     prompt: ?Prompt = null,
     workspace: ?workspace.Request = null,
     max_tokens: ?i64 = null,
@@ -80,6 +83,19 @@ pub const Input = struct {
     execution_witness: bool = false,
     /// The reply continues the final assistant message (continue_final_message, or a Messages prefill): prefill.zig.
     prefill: bool = false,
+    /// OpenAI `prediction` content text parts for lossless copy-drafting (0072); never enters prompt/KV.
+    prediction: []const []const u8 = &.{},
+    /// Original client-requested reasoning_effort before template coercion (used for per-effort budgets).
+    requested_effort: ?[]const u8 = null,
+
+    pub fn renderedTools(self: *const Input) []const Value {
+        return self.prompt_tools orelse self.tools;
+    }
+
+    /// True when tool_choice is "none" with rendered prompt_tools kept for prefix cache reuse (#272, #296).
+    pub fn suppressesTools(self: *const Input) bool {
+        return self.tools.len == 0 and self.renderedTools().len > 0;
+    }
 
     /// The prompt rows the engine computes: ``prompt_logprobs``' alternatives, or echo's ``logprobs`` when more.
     pub fn promptRows(input: Input) ?u8 {
@@ -314,6 +330,62 @@ pub const Prepared = struct {
 };
 
 /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
+/// The reasoning budget of a request without an explicit thinking_budget: its requested effort's
+/// (--thinking-budget-low/-medium), else --thinking-budget. An explicit thinking_budget (including 0)
+/// takes precedence and is not overridden by per-effort defaults.
+fn resolveThinkingBudget(config: anytype, budget_field: ?Value, requested_effort: ?[]const u8) error{InvalidBudget}!u32 {
+    if (budget_field) |bf| {
+        if (bf != .null) {
+            const explicit = bf.int64() orelse return error.InvalidBudget;
+            if (explicit < 0 or explicit > std.math.maxInt(u32)) return error.InvalidBudget;
+            if (explicit > 0) return @intCast(explicit);
+        }
+    }
+    const eff = effortBudget(config, requested_effort);
+    if (eff <= 0) return 0;
+    return @intCast(@min(eff, std.math.maxInt(u32)));
+}
+
+fn effortBudget(config: anytype, effort: ?[]const u8) i64 {
+    const e = effort orelse return config.thinking_budget;
+    const named: i64 = if (std.ascii.eqlIgnoreCase(e, "low") or std.ascii.eqlIgnoreCase(e, "minimal"))
+        config.thinking_budget_low
+    else if (std.ascii.eqlIgnoreCase(e, "medium")) config.thinking_budget_medium else 0;
+    return if (named > 0) named else config.thinking_budget;
+}
+
+test "effortBudget and resolveThinkingBudget: zero inherits effort/global default, invalid refused, positive overrides" {
+    const C = struct { thinking_budget: i64 = 0, thinking_budget_low: i64 = 1024, thinking_budget_medium: i64 = 4096 };
+    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "low"));
+    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "minimal"));
+    try std.testing.expectEqual(@as(i64, 4096), effortBudget(C{}, "Medium"));
+    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, "high"));
+    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, null));
+    try std.testing.expectEqual(@as(i64, 8000), effortBudget(C{ .thinking_budget = 8000, .thinking_budget_low = 0 }, "low"));
+    // explicit 0 inherits configured effort/global default (matching TensorFold contract)
+    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, .{ .int = "0" }, "low"));
+    try std.testing.expectEqual(@as(u32, 8000), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, .{ .int = "0" }, "high"));
+    // explicit positive wins over effort budget
+    try std.testing.expectEqual(@as(u32, 256), try resolveThinkingBudget(C{}, .{ .int = "256" }, "low"));
+    // out-of-range explicit budgets must be refused, never silently disabled/saturated/fallen through
+    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "-1" }, "low"));
+    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "4294967296" }, "low"));
+    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "9223372036854775808" }, "low"));
+    // omitted or null falls back to requested effort budget
+    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, "low"));
+    try std.testing.expectEqual(@as(u32, 4096), try resolveThinkingBudget(C{}, .null, "medium"));
+    try std.testing.expectEqual(@as(u32, 8000), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, null, "high"));
+    // thinkingFields preserves raw_effort before template coercion so low/medium budgets still fire on high-only templates
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const body = (try json.parse(arena.allocator(), "{\"reasoning_effort\":\"low\"}")).ok;
+    const tf = try fields_mod.thinkingFields(&cx, body, &.{"high"});
+    try std.testing.expectEqualStrings("high", tf.effort.?);
+    try std.testing.expectEqualStrings("low", tf.raw_effort.?);
+    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, tf.raw_effort));
+}
+
 pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Prepared {
     const a = cx.a;
     var input = initial;
@@ -361,7 +433,8 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
         if (!srv.config.clamp_max_tokens and input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
         limit = if (input.fill_room) room else @min(limit, room);
     }
-    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
+    const prompt_tools = input.renderedTools();
+    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, prompt_tools, rendered.ids, thinking, effort);
     var shared: std.ArrayList(u32) = .empty;
     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
         if (cut >= 512) try shared.append(a, @intCast(cut));
@@ -391,7 +464,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
         .chunks = try srv.chunks.request(a, rendered.ids, system_len),
         // from the tokens alone, for every request: cached states are keyed by tokens
         .decode_spans = try prompt_mod.replySpans(srv, cx, rendered.ids),
-        .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
+        .tools_json = if (prompt_tools.len > 0) try json.stringify(a, .{ .array = @constCast(prompt_tools) }, .{ .ascii = false }) else "",
         .decide = if (input.prompt == null and !background) prompt_mod.decideOf(srv, rendered.ids) else null,
         .images = rendered.images,
         .audios = rendered.audios,
@@ -411,6 +484,26 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
             request.memory_strip = @intCast(srv.empty_system_prefix.len);
         }
     }
+    // OpenAI `prediction` copy-drafting (0072): tokenize parts without BOS, separated by >= vbase sentinel.
+    if (srv.info.prediction and input.prediction.len > 0 and drafts and rendered.images.len == 0 and rendered.audios.len == 0 and !background) {
+        const pred_sep: u32 = (1 << 24) + 1;
+        const cap: usize = srv.info.prediction_max;
+        if (cap > 0) {
+            var pred_ids: std.ArrayList(u32) = .empty;
+            for (input.prediction) |part| {
+                if (part.len == 0 or pred_ids.items.len >= cap) continue;
+                const enc = srv.text.encode(a, part, false) catch continue;
+                if (enc.len == 0) continue;
+                if (pred_ids.items.len > 0) {
+                    if (pred_ids.items.len + 1 >= cap) break;
+                    pred_ids.append(a, pred_sep) catch break;
+                }
+                const take = @min(enc.len, cap - pred_ids.items.len);
+                pred_ids.appendSlice(a, enc[0..take]) catch break;
+            }
+            if (pred_ids.items.len > 0) request.prediction = pred_ids.items;
+        }
+    }
     const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt;
     if (salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), salt);
     request.salted = salt != 0;
@@ -426,13 +519,15 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
     errdefer srv.release(false, request);
     if (reasoning) {
         const budget_field = f.get("thinking_budget");
-        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+        const requested_effort = input.requested_effort orelse asked orelse srv.config.reasoning_effort;
+        const budget: u32 = resolveThinkingBudget(srv.config, budget_field, requested_effort) catch
+            return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
         if (budget > 0 and !srv.info.capability(.thinking_budget))
             return cx.refuse("thinking_budget is not supported by this native engine");
         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
         request.loop_stop = request.loop_guard and srv.config.loop_stop;
         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
-            if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+            if (budget > 0) request.think_budget = budget;
             request.think_close = srv.think_close;
             request.think_end = srv.think_close_end;
         }
@@ -502,7 +597,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     };
     srv.release(preparing, null); // a background request waits only while a foreground one prepares
     preparing = false;
-    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
+    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .suppress_tools = input.suppressesTools(), .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished

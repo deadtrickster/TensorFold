@@ -89,11 +89,16 @@ pub const Fake = struct {
     joins: usize = 0, // prompts whose last token joined a round (`joinBackend`)
     drafts_calls: usize = 0, // `draft` calls, and the most requests one took
     drafts_most: usize = 0,
+    fail_len: usize = 0, // `pieces` leaves error.Unbound at the pieces of a prompt this long, and runs the others
     fail_runs: usize = 0, // the next this many `pieces` calls fail with error.Unbound (`runBackend`)
     runs: usize = 0, // `pieces` calls that ran
     image_words: bool = false, // an image row feeds a word of its image's identity, as a tower's row would
     image_rows: usize = 0, // image rows fed (`image_words`): the rows a tower had to make
     gpu_charge: ?f64 = null, // each verify and step charges its streams this many GPU seconds, as a timed backend does
+    piece_wait_ms: u64 = 0, // each piece leaves this many ms of GPU work pending
+    step_wait_ms: u64 = 0, // each decode step (read or verify) waits this many ms, and for pending piece work first
+    pending_piece_ms: u64 = 0, // piece GPU work not yet waited for
+    wait_io: ?std.Io = null, // the clock those waits sleep on (null: no waits)
     head_accepts: ?usize = null, // head drafts a round right before one wrong (null: one in five wrong)
     keep_calls: usize = 0, // backend keep calls, including fully accepted lone windows when opted in
     full_keeps: usize = 0, // of those, windows kept whole (every row accepted): main never makes these
@@ -167,7 +172,13 @@ pub const Fake = struct {
             return error.Unbound;
         }
         x.runs += 1;
-        for (list) |p| try piece(ptr, p.stream, p.start, p.end, p.save);
+        for (list) |p| {
+            if (x.fail_len > 0 and p.stream.prompt_len == x.fail_len) if (p.failed) |own| {
+                own.* = error.Unbound;
+                continue;
+            };
+            try piece(ptr, p.stream, p.start, p.end, p.save);
+        }
     }
 
     fn join(ptr: *anyopaque, s: *Stream) anyerror!bool {
@@ -196,6 +207,20 @@ pub const Fake = struct {
         if (h.items.len != start or end + 1 > s.prompt_len) return error.PositionMismatch;
         for (start..end) |at| try h.append(x.gpa, x.word(s, at));
         x.pieces_run += 1;
+        if (x.piece_wait_ms > 0) x.pending_piece_ms += x.piece_wait_ms;
+    }
+
+    /// Wait for the pending piece work and then `ms` more, as waiting for a GPU stream does.
+    fn waitGpu(x: *Fake, ms: u64) void {
+        const total = x.pending_piece_ms + ms;
+        x.pending_piece_ms = 0;
+        const io = x.wait_io orelse return;
+        if (total > 0) std.Io.sleep(io, .fromMilliseconds(@intCast(total)), .awake) catch {};
+    }
+
+    /// What a planner's Rounds.sync does: wait for the pieces only.
+    pub fn syncPending(x: *Fake) void {
+        x.waitGpu(0);
     }
 
     fn finish(ptr: *anyopaque, s: *Stream) anyerror!void {
@@ -441,6 +466,7 @@ pub const Fake = struct {
 
     fn read(ptr: *anyopaque, handle: u64) anyerror!u32 {
         const x = self(ptr);
+        x.waitGpu(x.step_wait_ms);
         x.ringFree(handle);
         if (x.fail_read == handle) return error.GpuFailed;
         return x.drawn.items[handle];
@@ -448,6 +474,7 @@ pub const Fake = struct {
 
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const x = self(ptr);
+        x.waitGpu(x.step_wait_ms);
         x.rounds += 1;
         if (x.fail_round == x.rounds) return error.GpuFailed;
         x.last_rows = 0;

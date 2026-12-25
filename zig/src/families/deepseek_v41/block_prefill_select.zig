@@ -1,5 +1,6 @@
 //! A prefill segment's index selection: indexer scores, candidates, top-k (whole or streamed).
 
+const std = @import("std");
 const calls = @import("block_calls.zig");
 const longpf = @import("longpf.zig");
 const prefill = @import("block_prefill.zig");
@@ -121,14 +122,15 @@ pub fn select(s: *Seg, L: u32) !void {
     // <= 64 rows with scores within the index budget: attn_cuda's top-k; past the stream threshold: stream top-k
     const reindexing = md == .reindex and e.cfg.usesCandidates(L) and s.cand;
     const nvis = @max(@divFloor(e.end(), ratio), 1);
+    const nk_re = @min(cb * cbs, std.mem.alignForward(i64, nvis, 64));
     const streamed = !e.cfg.isCandidateSource(L) and !reindexing and n > 16 and nvis >= stream_min and @popCount(topk) == 1;
-    const fits = if (reindexing) n * cb * cbs * 16 <= e.o.index_budget else n * nvis * 12 <= e.o.index_budget;
+    const fits = if (reindexing) n * nk_re * 16 <= e.o.index_budget else n * nvis * 12 <= e.o.index_budget;
     if (n <= dtopk_rows and fits and !streamed) {
         // the whole segment's scores, then attn_cuda's top-k (over a source's candidate blocks) and visible counts
         const cand = try cands(e);
         if (reindexing) {
-            const sc = try s.scores(src, ratio, 0, n, try pos(e), cb * cbs, cand, cbs);
-            return e.topk(L, sc, cand, cb * cbs, ratio);
+            const sc = try s.scores(src, ratio, 0, n, try pos(e), nk_re, cand, cbs);
+            return e.topk(L, sc, cand, nk_re, ratio);
         }
         const sc = try s.scores(src, ratio, 0, n, try pos(e), nvis, null, 0);
         try e.topk(L, sc, cand, nvis, ratio);
@@ -137,7 +139,8 @@ pub fn select(s: *Seg, L: u32) !void {
     }
     if (md == .reindex and e.cfg.usesCandidates(L) and s.cand) {
         // backend.reindex: the row's own scores over its candidates' positions, in row blocks under the budget
-        const NK = cb * cbs;
+        const NK = nk_re;
+        const cb_eff = @divExact(NK, cbs);
         const whole = n * NK * 16 <= e.o.index_budget;
         const st = if (whole) n else step(e, NK * 16);
         var a: i64 = 0;
@@ -149,7 +152,9 @@ pub fn select(s: *Seg, L: u32) !void {
             const rows = @min(st, n - a);
             const p = if (whole) try pos(e) else try s.blockPos(j, a);
             const ck = try e.buf("L.ix.ckeys", .{}, .i32, &.{ rows, NK });
-            try e.glue("cand_keys", &.{ try rowsOf(e, try cands(e), .i32, a, rows, cb), ck, .{ .i = cbs } });
+            const c_all = try cands(e);
+            const c_sub = try e.view(c_all.t.role, .i32, &.{ rows, cb_eff }, &.{ cb, 1 }, c_all.t.offset + a * cb * 4);
+            try e.glue("cand_keys", &.{ c_sub, ck, .{ .i = cbs } });
             const sc = try s.scores(src, ratio, a, rows, p, NK, ck, 0);
             try e.glue("topk", &.{ try s.sortKeys(sc, rows, NK, ck), try rowsOf(e, sel[0], .i32, a, rows, topk), .{ .i = topk } });
         }
@@ -181,22 +186,48 @@ pub fn select(s: *Seg, L: u32) !void {
     try e.glue("counts", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = ratio } });
 }
 
-/// Stream top-k in row blocks within its scratch budget: each block's `_stream`, then the merge glue.
+/// The fewest rows whose selection the ranks share: under it the exchange costs about what the split saves.
+pub const shard_min: i64 = 128;
+
+/// TF_DSV41_INDEX_TP_SHARD: the rows of an `n`-row segment each rank selects for, in equal shares of `h` (the last one's
+/// tail empty), so the gathered [world x h] rows hold the segment's first. null: every rank selects every row.
+pub const Shard = struct {
+    h: i64,
+    lo: i64,
+    hi: i64,
+
+    pub fn of(n: i64, world: i64, rank: i64) ?Shard {
+        if (world < 2 or n < shard_min) return null;
+        const h = std.mem.alignForward(i64, cdiv(n, world), 16);
+        if ((world - 1) * h >= n) return null; // a rank with no row
+        return .{ .h = h, .lo = rank * h, .hi = @min(n, (rank + 1) * h) };
+    }
+};
+
+/// Stream top-k in row blocks within its scratch budget: each block's `_stream`, then the merge glue. A row's selection
+/// reads its own query, weights and visible keys alone, which every rank holds alike, so the shares are the whole's bits
+/// (after TensorFold fec7a61cd7, ashhart, which shares whole multiples of 16 x world rows; here any count).
 pub fn streamSelect(s: *Seg, src: u32, ratio: i64, topk: i64, out: Arg) !void {
     const e = s.e;
     const n = e.n;
     const IH: i64 = e.cfg.index_heads;
     const ID: i64 = e.cfg.index_dim;
-    const st = longpf.plan(n, @max(@divFloor(e.end(), ratio), 1), topk);
+    // several slots' segments in one run and TF_DSV41_PF_TBO's pairs keep every row on every rank
+    const share: ?Shard = if (e.o.index_tp_shard and s.multi == null and !e.o.pf_tbo) .of(n, e.o.world, e.o.rank) else null;
+    const lo: i64 = if (share) |x| x.lo else 0;
+    const hi: i64 = if (share) |x| x.hi else n;
+    const dst = if (share) |x| try e.buf("L.ix.sel_part", .{}, .i32, &.{ x.h, topk }) else out;
+    const st = longpf.plan(hi - lo, @max(@divFloor(e.start + hi, ratio), 1), topk);
     const spg = try e.paging(ratio, false);
-    var a: i64 = 0;
+    var a: i64 = lo;
     var j: usize = 0;
-    while (a < n) : ({
+    while (a < hi) : ({
         a += st;
         j += 1;
     }) {
-        const rows = @min(st, n - a);
-        const p = if (st >= n) try pos(e) else try s.blockPos(j, a);
+        const rows = @min(st, hi - a);
+        // a share always names its block's position, so every rank's program has the same roles
+        const p = if (share == null and st >= n) try pos(e) else try s.blockPos(j, a);
         const nk = @max(@divFloor(e.start + a + rows, ratio), 1);
         const ns = longpf.splits(nk);
         const buf = try e.buf("L.ix.stream", .{}, .i64, &.{ rows, ns, 2 * topk });
@@ -229,7 +260,7 @@ pub fn streamSelect(s: *Seg, src: u32, ratio: i64, topk: i64, out: Arg) !void {
                 .{ .name = "PSH", .arg = .{ .i = spg.psh } },
                 .{ .name = "KFP8", .arg = .{ .b = true } },
             });
-            try e.glue("stream_merge", &.{ buf, try rowsOf(e, out, .i32, a, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
+            try e.glue("stream_merge", &.{ buf, try rowsOf(e, dst, .i32, a - lo, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
             continue;
         }
         try e.triton("_stream", .{ rows, ns, 1 }, &.{
@@ -259,6 +290,7 @@ pub fn streamSelect(s: *Seg, src: u32, ratio: i64, topk: i64, out: Arg) !void {
             .{ .name = "KFP8", .arg = .{ .b = true } },
         });
         // the merge's gathered keys [rows, ns x topk] share the materialised path's sort keys' storage
-        try e.glue("stream_merge", &.{ buf, try rowsOf(e, out, .i32, a, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
+        try e.glue("stream_merge", &.{ buf, try rowsOf(e, dst, .i32, a - lo, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
     }
+    if (share) |x| try e.glue("select_gather", &.{ dst, try e.view(out.t.role, .i32, &.{ x.h * e.o.world, topk }, &.{ topk, 1 }, out.t.offset) });
 }

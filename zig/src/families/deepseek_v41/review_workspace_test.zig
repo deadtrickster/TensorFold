@@ -116,3 +116,17 @@ fn mappingCase(a: std.mem.Allocator) !void {
 test "Completion ownership: failed workspace mapping publication unwinds every partial external binding" {
     try t.checkAllAllocationFailures(t.allocator, mappingCase, .{});
 }
+
+test "Completion ownership: the plan's buffers are zero before anything is uploaded into them" {
+    var d = mock.init();
+    var runner: run.Runner = .{ .gpa = t.allocator, .d = &d, .stream = .{ .d = &d, .handle = null }, .kernels = undefined, .triton = undefined, .weights = undefined };
+    defer runner.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var plan: @import("buffers.zig").Plan = .{ .a = arena.allocator() };
+    try plan.sizes.put(arena.allocator(), "s.L0.gm.tg", 64);
+    try plan.sizes.put(arena.allocator(), "w.x", 64);
+    try runner.bind(&plan);
+    // the uploads that follow go on the runner's stream, which does not wait for the default stream's zeros
+    try t.expect(mock.default_fills == 2 and !mock.pending);
+}

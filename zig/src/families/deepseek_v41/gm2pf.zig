@@ -26,6 +26,13 @@ fn gu2On(e: *const E, r: Routed) bool {
     return e.o.gm_gu2 and e.n >= gu2_rows;
 }
 pub const cfg_dn: i64 = 0;
+/// down at 128-member passes: the 8-bit BF16-out kernel only (TF_DSV41_GM_FP8_WIDE)
+pub const cfg_dn2: i64 = 1; // exl3.dn2_cfg
+
+/// TF_DSV41_GM_FP8_WIDE: gate / up and down both over one plan of bm2, from that many rows on (a group's rows: all its members').
+fn wideOn(e: *const E, r: Routed) bool {
+    return e.o.gm_fp8_wide > 0 and e.n >= e.o.gm_fp8_wide and r.io.y.t.dt == .bf16;
+}
 /// x3gm.K2S: the widths gm2_kernel dispatches (x3gm.supported refuses a block with any other)
 pub const k2s: u32 = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10);
 
@@ -48,6 +55,18 @@ pub fn ofLaunches(names: anytype) Mode {
     return if (gu2 > rot) .split else .one;
 }
 
+/// The routed experts' buffers: picks and weights [rows, topk], the rotated inputs, Xd, Y.
+pub const Io = struct {
+    pk: Arg,
+    w6: Arg,
+    xg: Arg,
+    xu: Arg,
+    xd: Arg,
+    y: Arg,
+    /// inputs of one byte (`.i8`): their scales, one fp32 a pair. Null: FP16, or FP8 packed with its scales inside xg / xu
+    scales: ?[2]Arg = null,
+};
+
 /// One MoE call's routed experts after the rotation and the ticket's zeroing (block_prefill.zig's moeRows).
 pub const Routed = struct {
     L: u32,
@@ -58,12 +77,8 @@ pub const Routed = struct {
     Et: i64,
     D: i64,
     I: i64,
-    /// the routed picks [rows, topk] (gm_picks), the rotated inputs, Xd, Y, the ticket [2 x max_widths]
-    pk: Arg,
-    xg: Arg,
-    xu: Arg,
-    xd: Arg,
-    y: Arg,
+    io: Io,
+    /// [2 x max_widths]
     ticket: Arg,
     limit: f64,
     /// gate/up and down widths present (Widths.gm; bit k2): split's launches; `one` checks them when known
@@ -84,13 +99,19 @@ pub fn emit(e: *E, m: Mode, r: Routed) !void {
     const k2g = try e.buf("s.L{d}.gm.k2g", .{L}, .i32, &.{r.Et + 1});
     const k2d = try e.buf("s.L{d}.gm.k2d", .{L}, .i32, &.{r.Et + 1});
     if (m == .one) {
+        if (wideOn(e, r)) {
+            // in the 64-member plan's own roles at their own size: a shorter piece, whose passes are 64, finds them large enough
+            const p = try planOf(e, r, "g", 0, 0, false, tmax, bm2);
+            try gateupCfg(e, r, tab, k2g, p, 0, cfg_gu2);
+            return down(e, r, tab[2], k2d, p, 0, cfg_dn2);
+        }
         const p = try planOf(e, r, "g", 0, 0, false, tmax, bm);
         if (gu2On(e, r)) {
             // TF_DSV41_GM_GU2: 128-member passes over their own plan (same stable expert order as down's plan)
             const h = try planOf(e, r, "h", 0, 0, false, @divFloor(r.P, bm2) + r.Et + 1, bm2);
             try gateupCfg(e, r, tab, k2g, h, 0, cfg_gu2);
         } else try gateup(e, r, tab, k2g, p, 0);
-        return down(e, r, tab[2], k2d, p, 0);
+        return down(e, r, tab[2], k2d, p, 0, cfg_dn);
     }
     const w = r.widths orelse return error.NoWidth;
     for (0..2) |dn| {
@@ -98,7 +119,7 @@ pub fn emit(e: *E, m: Mode, r: Routed) !void {
         for (0..32) |kk| {
             if (w[dn] >> @intCast(kk) & 1 == 0) continue;
             const p = try planOf(e, r, if (dn == 1) "d" else "g", j, @intCast(kk), dn == 1, tmax, bm);
-            if (dn == 0) try gateup(e, r, tab, k2g, p, j) else try down(e, r, tab[2], k2d, p, j);
+            if (dn == 0) try gateup(e, r, tab, k2g, p, j) else try down(e, r, tab[2], k2d, p, j, cfg_dn);
             j += 1;
         }
     }
@@ -113,7 +134,7 @@ fn planOf(e: *E, r: Routed, tag: []const u8, j: i64, k2: i64, dn: bool, tmax: i6
         try e.buf("L.gm.{s}{d}.pcnt", .{ tag, j }, .i32, &.{tmax}),
         try e.buf("L.gm.{s}{d}.npass", .{ tag, j }, .i32, &.{1}),
     };
-    try e.glue("gm_plan", &.{ r.pk, p[0], p[1], p[2], p[3], p[4], .{ .i = k2 }, .{ .b = dn }, .{ .i = pass }, .{ .i = r.Et } });
+    try e.glue("gm_plan", &.{ r.io.pk, p[0], p[1], p[2], p[3], p[4], .{ .i = k2 }, .{ .b = dn }, .{ .i = pass }, .{ .i = r.Et } });
     return p;
 }
 
@@ -128,30 +149,31 @@ fn gateup(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64) !void {
 
 fn gateupCfg(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64, cfg: i64) !void {
     try e.ext("tf_dsv41_x3gm_v1.gateup2", &.{
-        r.xg,                                                        r.xu,
+        r.io.xg,                                                     r.io.xu,
         tab[0],                                                      tab[1],
         k2g,                                                         p[0],
         p[1],                                                        p[2],
         p[3],                                                        p[4],
         try ticketAt(e, r, j),                                       try e.weight("{s}.w1.svh", .{r.pre}, .f16, &.{ r.Et, r.I }),
         try e.weight("{s}.w3.svh", .{r.pre}, .f16, &.{ r.Et, r.I }), try e.weight("{s}.w2.suh", .{r.pre}, .f16, &.{ r.Et, r.I }),
-        r.xd,                                                        .{ .i = r.D },
+        r.io.xd,                                                     .{ .i = r.D },
         .{ .i = r.I },                                               .{ .b = false },
         .{ .i = cfg },                                               .{ .b = true },
         .{ .f = r.limit },                                           .{ .b = true },
     });
+    if (r.io.scales) |s| try e.appendLast(&.{ s[0], s[1] });
 }
 
 /// x3gm.cpp down2(xd, td, k2e, order, pe, poff, pcnt, npass, ticket, svh_d, y, K, N, cfg, use_ticket, tables)
-fn down(e: *E, r: Routed, td: Arg, k2d: Arg, p: [5]Arg, j: i64) !void {
+fn down(e: *E, r: Routed, td: Arg, k2d: Arg, p: [5]Arg, j: i64, cfg: i64) !void {
     try e.ext("tf_dsv41_x3gm_v1.down2", &.{
-        r.xd,                               td,
+        r.io.xd,                            td,
         k2d,                                p[0],
         p[1],                               p[2],
         p[3],                               p[4],
         try ticketAt(e, r, max_widths + j), try e.weight("{s}.w2.svh", .{r.pre}, .f16, &.{ r.Et, r.D }),
-        r.y,                                .{ .i = r.I },
-        .{ .i = r.D },                      .{ .i = cfg_dn },
+        r.io.y,                             .{ .i = r.I },
+        .{ .i = r.D },                      .{ .i = cfg },
         .{ .b = true },                     .{ .b = true },
     });
 }

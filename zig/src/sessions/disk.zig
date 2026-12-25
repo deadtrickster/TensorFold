@@ -574,6 +574,12 @@ pub const Disk = struct {
         try d.free_recs.append(d.gpa, id);
     }
 
+    /// Deletes a written file the index never took (Store: a park another rank could not write).
+    pub fn discard(d: *Disk, key: Digest) void {
+        var nb: [48]u8 = undefined;
+        _ = linux.unlinkat(d.dir.handle, fileName(key, "tfs", &nb), 0);
+    }
+
     /// Deletes least recently used files without dependents while over budget; their keys go to out.
     pub fn trim(d: *Disk, out: *std.ArrayList(Digest)) !void {
         var id = d.oldest;

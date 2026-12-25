@@ -9,24 +9,45 @@ const Emitter = block.Emitter;
 /// The width table's names, under a block, of the projections `names.plainOf` covers.
 pub const projections = [_][]const u8{ "wq_a", "comp_wkv", "comp_wgate", "ix_wk", "ix_wq_b" };
 
-/// plain_fp64.BK: the K step `_plain` accumulates in, ascending, whatever the row count.
-const plain_bk: i64 = 256;
+pub fn isEngramWkv(w: []const u8) bool {
+    return std.mem.endsWith(u8, w, ".engram.wkv");
+}
 
-/// A float projection: `_plain`'s fp64 sums, rounded to fp32 then bf16 in the launch, into `p.y` from column `p.col`.
+pub fn engramFp8Bytes(rows: usize, cols: usize) usize {
+    return std.mem.alignForward(usize, rows * cols, 256) + rows * 4;
+}
+
+/// A float projection: cuBLASLt BF16xBF16 (or FP8 E4M3 + per-row FP32 scale for engram.wkv) -> BF16 output into `p.y` from column `p.col`.
 pub fn plain(e: *Emitter, p: Emitter.Proj) !void {
     const k: i64 = @intCast(p.k);
     const n: i64 = @intCast(p.n);
     const y = p.y.t;
-    if (y.dt != .bf16 or y.shape.len != 2 or p.x.t.shape.len != 2) return error.Unsupported;
-    // `_plain` has no output stride of its own: it stores at OUT + row * N + output, so N is `y`'s row stride
+    if (y.dt != .bf16 or p.x.t.dt != .bf16 or y.shape.len != 2 or p.x.t.shape.len != 2) return error.Unsupported;
     const stride = y.stride[0];
     const out = try e.view(y.role, .bf16, &.{ e.n, n }, &.{ stride, 1 }, y.offset + 2 * @as(i64, @intCast(p.col)));
-    try e.triton("_plain", .{ e.n, n, 1 }, &.{
-        .{ .name = "X", .arg = p.x },                                                 .{ .name = "x_rs", .arg = .{ .i = p.x.t.stride[0] } },
-        .{ .name = "W", .arg = try e.weight("{s}.plain", .{p.w}, .f32, &.{ n, k }) }, .{ .name = "w_rs", .arg = .{ .i = k } },
-        .{ .name = "OUT", .arg = out },                                               .{ .name = "K", .arg = .{ .i = k } },
-        .{ .name = "N", .arg = .{ .i = stride } },                                    .{ .name = "BK", .arg = .{ .i = plain_bk } },
-        .{ .name = "PDL", .arg = .{ .b = false } },                                   .{ .name = "BF16", .arg = .{ .b = true } },
+    if (e.o.engram_wkv_fp8 and isEngramWkv(p.w) and (p.k & 31) == 0) {
+        const packed_bytes: i64 = @intCast(engramFp8Bytes(p.n, p.k));
+        try e.ext("tf_dsv41_plain_bf16.engram_fp8", &.{
+            p.x,
+            try e.weight("{s}.plain", .{p.w}, .u8, &.{packed_bytes}),
+            out,
+            .{ .i = e.n },
+            .{ .i = n },
+            .{ .i = k },
+            .{ .i = p.x.t.stride[0] },
+            .{ .i = stride },
+        });
+        return;
+    }
+    try e.ext("tf_dsv41_plain_bf16.gemm", &.{
+        p.x,
+        try e.weight("{s}.plain", .{p.w}, .bf16, &.{ n, k }),
+        out,
+        .{ .i = e.n },
+        .{ .i = n },
+        .{ .i = k },
+        .{ .i = p.x.t.stride[0] },
+        .{ .i = stride },
     });
 }
 
@@ -34,9 +55,12 @@ pub fn plain(e: *Emitter, p: Emitter.Proj) !void {
 pub fn floatWidths(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths) !block.Widths {
     var out: block.Widths = .{ .dense = try w.dense.clone(a), .experts = w.experts, .gm = w.gm };
     var nb: [64]u8 = undefined;
-    for (0..cfg.layers) |L| for (projections) |proj| {
-        if (out.dense.getPtr(try std.fmt.bufPrint(&nb, "L{d}.attn.{s}", .{ L, proj }))) |k2| k2.* = 0;
-    };
+    for (0..cfg.layers) |L| {
+        for (projections) |proj| {
+            if (out.dense.getPtr(try std.fmt.bufPrint(&nb, "L{d}.attn.{s}", .{ L, proj }))) |k2| k2.* = 0;
+        }
+        if (out.dense.getPtr(try std.fmt.bufPrint(&nb, "L{d}.engram.wkv", .{L}))) |k2| k2.* = 0;
+    }
     return out;
 }
 
@@ -90,4 +114,31 @@ test "aot-needs enumerates the float width table only when TF_DSV41_FLOAT_LINEAR
         try std.testing.expect(!ts[0].plain("L2.attn.wq_a"));
         if (count == 2) try std.testing.expect(ts[1].plain("L2.attn.wq_a"));
     }
+}
+
+test "engram.wkv emits engram_fp8 when engram_wkv_fp8 is on and keeps attn plain projections on BF16 gemm" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: Config = .{};
+    var w: block.Widths = .{};
+    try w.dense.put(a, "L1.engram.wkv", 0);
+    try w.dense.put(a, "L2.attn.comp_wgate", 0);
+
+    var e_fp8: Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = .{ .engram_wkv_fp8 = true }, .n = 4, .start = 0 };
+    const x_eng = try e_fp8.buf("L.engram.rows", .{}, .bf16, &.{ 4, 6144 });
+    const y_eng = try e_fp8.buf("L.engram.kv", .{}, .bf16, &.{ 4, 12800 });
+    try plain(&e_fp8, .{ .w = "L1.engram.wkv", .x = x_eng, .y = y_eng, .k = 6144, .n = 12800 });
+    const x_att = try e_fp8.buf("L.xn", .{}, .bf16, &.{ 4, 5120 });
+    const y_att = try e_fp8.buf("L.comp", .{}, .bf16, &.{ 4, 512 });
+    try plain(&e_fp8, .{ .w = "L2.attn.comp_wgate", .x = x_att, .y = y_att, .k = 5120, .n = 512 });
+
+    try std.testing.expectEqual(@as(usize, 2), e_fp8.out.items.len);
+    try std.testing.expectEqualStrings("tf_dsv41_plain_bf16.engram_fp8", e_fp8.out.items[0].name);
+    try std.testing.expectEqual(@as(i64, @intCast(engramFp8Bytes(12800, 6144))), e_fp8.out.items[0].args[1].arg.t.shape[0]);
+    try std.testing.expectEqualStrings("tf_dsv41_plain_bf16.gemm", e_fp8.out.items[1].name);
+
+    var e_bf16: Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = .{ .engram_wkv_fp8 = false }, .n = 4, .start = 0 };
+    try plain(&e_bf16, .{ .w = "L1.engram.wkv", .x = x_eng, .y = y_eng, .k = 6144, .n = 12800 });
+    try std.testing.expectEqualStrings("tf_dsv41_plain_bf16.gemm", e_bf16.out.items[0].name);
 }

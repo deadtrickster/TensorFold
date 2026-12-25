@@ -6,6 +6,7 @@ const errors = @import("errors.zig");
 const pyrepr = @import("pyrepr.zig");
 const tool_specs = @import("tool_specs.zig");
 const structural_tag = @import("structural_tag.zig");
+const schema_normalize = @import("schema_normalize.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 
@@ -91,7 +92,7 @@ pub fn schemaValue(cx: *Cx, raw: Value, where: []const u8) errors.Refused!Value 
     };
     if (value == .bool) value = if (value.bool) .{ .object = try json.newObject(cx.a) } else .null;
     if (value != .object) return cx.fail(.request, "{s} must be a JSON schema object", .{where});
-    return value;
+    return schema_normalize.normalizeSchema(cx.a, value);
 }
 
 fn text(cx: *Cx, v: Value, where: []const u8) errors.Refused![]const u8 {
@@ -218,4 +219,8 @@ test "grammar and regex nesting is refused before compiler recursion" {
     try checkNesting(&cx, .grammar, literals, "grammar");
     const regex_class = "[()\\\\(]{2}";
     try checkNesting(&cx, .regex, regex_class, "regex");
+}
+
+test {
+    _ = schema_normalize;
 }

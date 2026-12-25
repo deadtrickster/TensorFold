@@ -81,6 +81,7 @@ pub fn plainOf(spec: GroupSpec) ?NativeSpec {
         .comp_wgate => "attn.compressor.wgate.weight",
         .ix_wk => "attn.indexer.wk.weight",
         .ix_wq_b => "attn.indexer.wq_b.weight",
+        .engram_wkv => "engram.wkv.weight",
         else => return null,
     };
     // `.half` is the indexer weights_proj's own storage rule: bf16 or fp16 in the pack, bf16 values in the forward
@@ -191,10 +192,14 @@ pub const NativeSpec = struct {
     }
 };
 
-pub const Natives = List(NativeSpec, 24);
+pub const Natives = List(NativeSpec, 25);
 
 /// A block's native tensors: norms, mHC mixers, the sink, compressor / indexer pieces, the router, Engram's q.k.
 pub fn blockNatives(c: *const Config, layer: u32) !Natives {
+    return blockNativesWithBias(c, layer, false);
+}
+
+pub fn blockNativesWithBias(c: *const Config, layer: u32, image_bias: bool) !Natives {
     var n: Natives = .{};
     const hc = c.hc_mult;
     const mix = (2 + hc) * hc; // pre (hc), post (hc) and the hc x hc residual mix
@@ -218,6 +223,7 @@ pub fn blockNatives(c: *const Config, layer: u32) !Natives {
     const ex = c.expertsOf(layer);
     try n.push(.m("ffn.gate.weight", .half, ex.count, c.hidden));
     try n.push(.v("ffn.gate.bias", .bias, ex.count));
+    if (image_bias and c.isBackbone(layer)) try n.push(.v("ffn.gate.bias_vl", .bias, ex.count));
     if (c.isEngram(layer)) {
         try n.push(.m("engram.q_weight", .param, hc, c.hidden));
         try n.push(.m("engram.k_weight", .param, hc, c.hidden));
@@ -258,7 +264,7 @@ pub const dspark_main_proj = "main_proj";
 /// Names the text engine never reads: vision tower, image markers, image routing bias, bf16 copies of EXL3 groups.
 pub fn ignored(name: []const u8, has: anytype) bool {
     for ([_][]const u8{ "vision.", "aligner.", "image_" }) |p| if (std.mem.startsWith(u8, name, p)) return true;
-    if (std.mem.endsWith(u8, name, ".ffn.gate.bias_vl")) return true;
+    if (std.mem.endsWith(u8, name, ".ffn.gate.bias_vl") or std.mem.endsWith(u8, name, ".attn.compressor.ape")) return true;
     if (std.mem.endsWith(u8, name, ".weight")) {
         var buf: [256]u8 = undefined;
         const base = name[0 .. name.len - ".weight".len];

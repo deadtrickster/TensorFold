@@ -46,7 +46,16 @@ pub fn backboneLayers(a: std.mem.Allocator, cfg: *const Config, o: anytype) ![]c
 pub fn buildPlan(gpa: std.mem.Allocator, cfg: *const Config, pack: *const Pack, rank: u32, world: u32, blocks: []const u32, o: anytype, float_linear: bool) !plan.Plan {
     if (o.stage_rank) |which| return plan.buildStage(gpa, cfg, pack, which);
     if (o.front_stage) return plan.buildFrontTp(gpa, cfg, pack, rank, world, float_linear);
-    return plan.build(gpa, cfg, pack, .{ .rank = rank, .world = world, .blocks = blocks, .top = true, .dspark = o.drafts, .float_linear = float_linear });
+    const vision = try @import("image_opts.zig").fromEnv();
+    return plan.build(gpa, cfg, pack, .{
+        .rank = rank,
+        .world = world,
+        .blocks = blocks,
+        .top = true,
+        .dspark = o.drafts,
+        .float_linear = float_linear,
+        .image_bias = vision.bias,
+    });
 }
 
 pub fn configureForward(f: anytype, backbone: []const u32, o: anytype) void {

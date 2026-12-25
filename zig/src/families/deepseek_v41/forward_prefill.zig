@@ -9,6 +9,7 @@ const run = @import("run.zig");
 const block = @import("block.zig");
 const block_prefill = @import("block_prefill.zig");
 const longpf = @import("longpf.zig");
+const turns = @import("turns.zig");
 const image_opts = @import("image_opts.zig");
 const fwd = @import("forward.zig");
 const eh = @import("engram_host.zig");
@@ -19,6 +20,8 @@ const serve_knobs = @import("serve_knobs.zig");
 const pf_k4 = @import("forward_prefill_k4.zig");
 const pf_finish = @import("forward_prefill_finish.zig");
 const pf_glue = @import("forward_prefill_glue.zig");
+const pf_group = @import("forward_prefill_group.zig");
+const scoring = @import("forward_score.zig");
 const Forward = fwd.Forward;
 
 pub const log = std.log.scoped(.dsv41);
@@ -39,11 +42,20 @@ pub const State = struct {
     layer: u32 = 0,
     /// TF_DSV41_PREFETCH_AHEAD: the next segment's Engram reads issued before this one runs
     ahead: bool = false,
+    /// TF_DSV41_PREFETCH_LATE: issued behind this one's launches instead; asking takes the thread up to 0.25 s, the GPU's work covers it
+    late: bool = false,
     /// long prompts' buffers (longpf.zig)
     long: longpf.State = .{},
     /// TF_DSV41_PF_TBO: micro-batch B's own long-prompt buffers, and the pair in flight
     long_b: longpf.State = .{},
     tbo: ?*Pair = null,
+    /// TF_DSV41_PF_GROUP: a layer's routed experts run once for up to this many segments (0: a segment at a time)
+    group: u32 = 0,
+    /// its rotated inputs in one byte with their scales apart (TF_DSV41_PF_MOE_FP8's kernels are loaded)
+    group_fp8: bool = false,
+    flight: ?*pf_group.Flight = null,
+    /// groups that ran as single segments because their program could not be emitted
+    group_refused: u64 = 0,
     /// TF_DSV41_PF_4K: 4,096-row segments in the prefill's own workspace (`K4`); the forward's plan stays 2,048 rows
     k4: bool = false,
     k4ws: K4 = .{},
@@ -60,6 +72,13 @@ pub const State = struct {
     /// what "w.taps" holds after the prompt: positions [taps_at, taps_at + taps_rows) at rows 0 ..: the DSpark hand-off
     taps_at: u64 = 0,
     taps_rows: u32 = 0,
+    /// TF_DSV41_LAYER_TURNS: the writing streams' rounds between a piece's layers
+    turns: turns.State = .{},
+    /// TF_DSV41_PROMPT_LOGPROBS: the plan holds a scored prompt's programs; and the scored call in flight (forward_score.zig)
+    scores: bool = false,
+    score: ?*scoring.Pass = null,
+    /// TF_DSV41_PROMPT_LOGPROBS_WRITE: a long scored prompt's last rows, scored through writing windows (target.zig)
+    score_write: u32 = 0,
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
         s.long.deinit(gpa);
@@ -125,7 +144,7 @@ fn finishMultiFn(f: *Forward, slots: []const u32, out: []Replayed) anyerror!void
     return finishMulti(f, slots, out);
 }
 
-pub const hooks_table: @import("forward_hooks.zig").Prefill = .{ .plan = planFn, .prompt = promptFn, .promptMulti = promptMultiFn, .finish = finishFn, .finishMulti = finishMultiFn, .ahead = aheadFn, .replaying = replayingFn, .deinit = deinitFn };
+pub const hooks_table: @import("forward_hooks.zig").Prefill = .{ .plan = planFn, .prompt = promptFn, .promptMulti = promptMultiFn, .finish = finishFn, .finishMulti = finishMultiFn, .scored = scoring.prefill, .leave = pf_k4.k4Leave, .ahead = aheadFn, .replaying = replayingFn, .deinit = deinitFn };
 
 /// Adds the prefill program's roles at `rows` (the largest segment) to `p`, at every start and segment size it uses.
 pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
@@ -134,7 +153,7 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
     defer la.deinit();
     const layers = try f.backbone(la.allocator());
     try planPrograms(f, p, rows, layers);
-    if (state(f).k4 or (state(f).mode == .replay and f.opts.pf_tbo)) {
+    if (state(f).k4 or (state(f).mode == .replay and (f.opts.pf_tbo or state(f).group > 1))) {
         const ws = &state(f).k4ws;
         if (ws.plan == null) {
             ws.plan = .{ .a = f.gpa };
@@ -151,9 +170,11 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
 /// The forward's prefill programs at `rows` (`plan` without the workspace).
 pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !void {
     // The second streams buffer runs at up to split_rows rows, so plan a program there too.
-    const sizes = [_]u32{ rows, 64, @intCast(block_prefill.split_rows), 17, 16 };
+    const split_below: u32 = if (f.opts.mhc_pf_split) @intCast(@import("mhc_split.zig").min_rows - 1) else 0;
+    const pf_below: u32 = if (f.opts.mhc_pf_fused) @intCast(block_prefill.pf_rows - 1) else 0;
+    const sizes = [_]u32{ rows, split_below, pf_below, 64, @intCast(block_prefill.split_rows), 17, 16 };
     for (sizes, 0..) |n, i| {
-        if (n > rows) continue; // no segment is that long
+        if (n == 0 or n > rows) continue; // no segment is that long
         if (i > 0 and n == sizes[i - 1]) continue;
         if (i > 0 and n == rows) continue;
         const top = try lastStart(f, layers, n, .whole);
@@ -162,15 +183,28 @@ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u3
             defer ea.deinit();
             // replay's segments run the encoder (no head); headless front_stage never loads "head"
             const head = state(f).mode != .replay and !f.front_stage;
-            try p.add(try block_prefill.emitPrefill(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), layers, n, start, head));
+            try p.add(try turns.own(&state(f).turns, ea.allocator(), try block_prefill.emitPrefill(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), layers, n, start, head)));
         }
     }
-    if (state(f).mode == .replay) try planReplay(f, p, rows, layers);
+    if (state(f).mode == .replay) try planReplay(f, p, rows, layers) else if (block_prefill.splitText(image_opts.planOptions(f))) |text| {
+        var ta = std.heap.ArenaAllocator.init(f.gpa);
+        defer ta.deinit();
+        try p.add(try turns.own(&state(f).turns, ta.allocator(), try block_prefill.emitPrefill(ta.allocator(), f.cfg, f.widths, text, layers, rows, 0, !f.front_stage)));
+    }
     // the multi-segment runs (TF_DSV41_PIECE_RUNS / _REPLAY_RUNS): their own roles and their rows' at `rows`
     var ra = std.heap.ArenaAllocator.init(f.gpa);
     defer ra.deinit();
     const replay = state(f).mode == .replay;
-    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, image_opts.planOptions(f), if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
+    // A split image segment runs alone. Passing its image_rows = -1 here would skip the text runs' buffers.
+    if (f.opts.short_join > 0) {
+        // TF_DSV41_SHORT_JOIN: a run of pieces uses the names a piece's program uses, so both share their buffers. The runs below
+        // cannot be emitted then, but a group's plain roles had their size from them alone: the group's own program gives it here
+        try pf_group.planPlain(f, p, layers);
+        for ((try block_prefill.planShort(ra.allocator(), f.cfg, f.widths, f.opts, try encoderLayers(f, layers), rows, .encoder)).items) |cs| try p.add(try turns.own(&state(f).turns, ra.allocator(), cs));
+        for ((try block_prefill.planShort(ra.allocator(), f.cfg, f.widths, f.opts, try decoderLayers(f, layers), rows, .decoder)).items) |cs| try p.add(cs);
+        return @import("index_scratch.zig").plan(p, rows, image_opts.planOptions(f), f.cfg, "");
+    }
+    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, f.opts, if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
     for (runs.items) |cs| try p.add(cs);
     try @import("index_scratch.zig").plan(p, rows, image_opts.planOptions(f), f.cfg, "");
 }
@@ -195,7 +229,12 @@ fn planReplay(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !vo
     const dec = try decoderLayers(f, layers);
     var ea = std.heap.ArenaAllocator.init(f.gpa);
     defer ea.deinit();
-    try p.add(try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows, 0, .encoder));
+    try p.add(try turns.own(&state(f).turns, ea.allocator(), try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows, 0, .encoder)));
+    for ((try block_prefill.planUnsplit(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows)).items) |cs| try p.add(try turns.own(&state(f).turns, ea.allocator(), cs));
+    // a scored prompt's segments mix whole at any length: planned at the largest and where the paths change below it
+    if (state(f).scores) for ([_]u32{ rows, @intCast(@import("mhc_split.zig").min_rows) }) |n| {
+        if (n <= rows) try p.add(try turns.own(&state(f).turns, ea.allocator(), try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, scoring.segmentOptions(image_opts.planOptions(f)), enc, n, 0, .encoder)));
+    };
     for ([_]u32{ 16, 17, 32, 33, 64, 65, ced.keep }) |m| {
         if (m > rows) continue;
         const top = try lastStart(f, dec, m, .decoder);
@@ -203,6 +242,7 @@ fn planReplay(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !vo
             var da = std.heap.ArenaAllocator.init(f.gpa);
             defer da.deinit();
             try p.add(try block_prefill.emitReplay(da.allocator(), f.cfg, f.widths, image_opts.planOptions(f), dec, m, start, .decoder));
+            if (state(f).scores) try p.add(try scoring.emit(da.allocator(), f.cfg, f.widths, image_opts.planOptions(f), dec, m, start));
         }
     }
 }
@@ -282,6 +322,8 @@ pub const Micro = struct {
 
 pub const Pair = struct { a: Micro, b: Micro };
 
+pub const aloneRows = pf_group.aloneRows;
+
 /// The prompt `ids` from the slot's position (forward.prefill: the leader has sent it to the followers).
 pub fn prompt(f: *Forward, ids_in: []const u32) !void {
     const st = state(f);
@@ -297,7 +339,7 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
     try ready(f);
     // TF_DSV41_PF_4K / _PF_TBO: the workspace for this call, decided on every rank alike (else 2,048-row segments)
     st.ws_ok = true;
-    if (st.k4 or (st.mode == .replay and f.opts.pf_tbo)) st.ws_ok = try wsAgreed(f);
+    if (st.k4 or (st.mode == .replay and f.opts.pf_tbo) or pf_group.wants(f, ids.len)) st.ws_ok = try wsAgreed(f);
     const seg: usize = segmentRows(f);
     defer st.next.clearRetainingCapacity();
     var at: usize = 0;
@@ -305,15 +347,31 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
         // TF_DSV41_PF_TBO: two segments at a time (the second at least tbo_min rows), else one
         if (pairOf(f, ids.len - at)) |pr| {
             const n = pr[0] + pr[1];
-            if (st.ahead) ahead(f, ids, at, n, seg);
+            const next = nextOf(f, ids, at, n, seg);
+            if (!st.late) readAhead(f, &next);
             if (try segmentPair(f, ids[at .. at + pr[0]], ids[at + pr[0] .. at + n])) {
+                if (st.late) readAhead(f, &next);
+                at += n;
+                continue;
+            }
+        }
+        // TF_DSV41_PF_GROUP: the segments ahead whose experts run together, else one
+        if (pf_group.next(f, ids.len - at)) |g| {
+            const n = g.total();
+            const next = nextOf(f, ids, at, n, st.group * seg);
+            if (try pf_group.segments(f, ids[at .. at + n], g)) {
+                readAhead(f, &next);
                 at += n;
                 continue;
             }
         }
         const n = @min(seg, ids.len - at);
-        if (st.ahead) ahead(f, ids, at, n, seg);
+        const next = nextOf(f, ids, at, n, seg);
+        if (!st.late) readAhead(f, &next);
+        const start = f.slot.pos;
         try segment(f, ids[at .. at + n], at + n == ids.len and st.mode == .full and !f.front_stage);
+        if (st.score) |s| try scoring.segment(f, s, start, ids[at .. at + n]);
+        if (st.late) readAhead(f, &next);
         at += n;
     }
 }
@@ -347,6 +405,8 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
     // under TF_DSV41_PF_4K a micro-batch past the forward's rows is a 4K one (both in the workspace: wsPair)
     const big = st.k4 and @max(na, nb) > f.opts.prefill_rows;
     const o0 = image_opts.segmentOptions(f, ia.ptr[0 .. na + nb]);
+    // a pair runs on the base options' programs: an image keep or split would not reach stream B (one segment at a time)
+    if (!image_opts.textOnly(o0)) return false;
     const o = if (big) k4Options(o0) else o0;
     const plain = block_prefill.emitTbo(a, f.cfg, f.widths, o, layers, na, nb, @intCast(start)) catch |e| switch (e) {
         error.Unsupported => return false,
@@ -381,7 +441,7 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
     }
     try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(na + nb), false);
+    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(na + nb), start, false);
     // the commit: both micro-batches' rows as one segment, the carries from B's last rows (its roles in the workspace)
     const both = ia.ptr[0 .. na + nb];
     f.ids = both;
@@ -394,31 +454,105 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
     return true;
 }
 
-/// Read-ahead of the Engram rows after segment ids[at .. at + n] (next segment or piece); a wrong guess costs a read.
-fn ahead(f: *Forward, ids: []const u32, at: usize, n: usize, seg: usize) void {
+/// The tokens to read Engram rows ahead for, and the ones before them; no `ids`: nothing to read.
+pub const Next = struct {
+    ids: []const u32 = &.{},
+    before: [eh.max_ngram]u32 = undefined,
+    len: usize = 0,
+
+    /// What follows segment ids[at .. at + n]: the call's next segment, else `piece` (the prompt's next piece). `tail`: the slot's
+    /// last tokens BEFORE the segment: taken before it runs, since its commit moves them.
+    pub fn after(ids: []const u32, at: usize, n: usize, seg: usize, piece: []const u32, tail: []const u32, keep: usize) Next {
+        const b = at + n;
+        var x: Next = .{ .ids = if (b < ids.len) ids[b..][0..@min(seg, ids.len - b)] else piece };
+        const new = @min(n, keep);
+        const old = @min(tail.len, keep - new);
+        @memcpy(x.before[0..old], tail[tail.len - old ..]);
+        @memcpy(x.before[old..][0..new], ids[b - new .. b]);
+        x.len = old + new;
+        return x;
+    }
+
+    /// `whole` cut every `rows` tokens, each part with the tokens before it.
+    pub const Parts = struct {
+        whole: *const Next,
+        rows: usize,
+        keep: usize,
+        at: usize = 0,
+
+        pub fn next(p: *Parts) ?Next {
+            const w = p.whole;
+            if (p.at >= w.ids.len) return null;
+            var x: Next = .{ .ids = w.ids[p.at..][0..@min(p.rows, w.ids.len - p.at)], .before = w.before, .len = w.len };
+            if (p.at > 0) {
+                const new = @min(p.at, p.keep);
+                const old = @min(w.len, p.keep - new);
+                @memcpy(x.before[0..old], w.before[w.len - old .. w.len]);
+                @memcpy(x.before[old..][0..new], w.ids[p.at - new .. p.at]);
+                x.len = old + new;
+            }
+            p.at += x.ids.len;
+            return x;
+        }
+    };
+};
+
+fn nextOf(f: *Forward, ids: []const u32, at: usize, n: usize, seg: usize) Next {
     const st = state(f);
-    if (at + n < ids.len) return readAhead(f, ids, at, n, ids[at + n .. at + n + @min(seg, ids.len - at - n)]);
-    if (st.next.items.len > 0) readAhead(f, ids, at, n, st.next.items);
+    const h = f.engram orelse return .{};
+    if (!st.ahead or !f.engram_prefetch) return .{};
+    return .after(ids, at, n, seg, st.next.items, f.slot.tail[0..f.slot.tail_len], h.max_ngram - 1);
 }
 
-fn readAhead(f: *Forward, ids: []const u32, at: usize, n: usize, next: []const u32) void {
+/// Read-ahead of the Engram rows of `x` (next segment or piece); a wrong guess costs a read.
+fn readAhead(f: *Forward, x: *const Next) void {
+    if (x.ids.len == 0) return;
     const h = f.engram orelse return;
-    if (!f.engram_prefetch) return;
     const src = (f.engramSource(h) catch return) orelse return;
-    const keep: usize = h.max_ngram - 1;
-    const b = at + n;
-    var buf: [2 * eh.max_ngram]u32 = undefined;
-    const lb: []const u32 = if (n >= keep) ids[b - keep .. b] else blk: {
-        const old = @min(f.slot.tail_len, keep - n);
-        @memcpy(buf[0..old], f.slot.tail[f.slot.tail_len - old .. f.slot.tail_len]);
-        @memcpy(buf[old .. old + n], ids[at..b]);
-        break :blk buf[0 .. old + n];
-    };
-    h.prefetch(f.gpa, src, next, lb, f.comm.rank(), f.comm.world());
+    // a group's members read their rows one after another: a batch each, as each will ask for them
+    var parts: Next.Parts = .{ .whole = x, .rows = if (state(f).group > 1) @intCast(f.opts.prefill_rows) else x.ids.len, .keep = h.max_ngram - 1 };
+    while (parts.next()) |p| h.prefetch(f.gpa, src, p.ids, p.before[0..p.len], f.comm.rank(), f.comm.world());
+}
+
+/// The rows before a resume point through the encoder once more, for the state a snapshot there would hold: the window
+/// rings, the carries, Engram's tail and the stash. The slot stands at the first of `ids` with its pool rows stored up to
+/// the resume point; they are read, not written. With ced.rewindRows rows every value kept is the full prefill's.
+pub fn rewind(f: *Forward, ids_in: []const u32) !void {
+    const st = state(f);
+    if (st.mode != .replay or f.slot.pending != null or ids_in.len == 0) return error.BadWindow;
+    st.ids.clearRetainingCapacity();
+    try st.ids.appendSlice(f.gpa, ids_in);
+    const ids = st.ids.items;
+    if (!image_opts.textOnly(image_opts.segmentOptions(f, ids))) return error.Unsupported;
+    // as Forward.prefill, which these passes do not come through: their Engram rows are read here, not at the gate the
+    // last window armed (its staging holds TF_DSV41_ENGRAM_GATE_ROWS rows), and nothing in them is sent or a decode phase
+    f.gated = false;
+    const was_quiet = f.quiet;
+    f.quiet = true;
+    defer f.quiet = was_quiet;
+    const prev_phase = f.hash_phase;
+    f.hash_phase = .prefill;
+    defer f.hash_phase = prev_phase;
+    st.taps_rows = 0;
+    try ready(f);
+    f.window_from = f.slot.pos;
+    defer f.window_from = null;
+    const seg: usize = @intCast(f.opts.prefill_rows);
+    var at: usize = 0;
+    while (at < ids.len) {
+        const n = @min(seg, ids.len - at);
+        try segmentPart(f, ids[at .. at + n], false, .rewind);
+        at += n;
+    }
 }
 
 /// One segment at the slot's position, run eagerly, then committed.
 fn segment(f: *Forward, ids: []const u32, head: bool) !void {
+    return segmentPart(f, ids, head, .encoder);
+}
+
+/// `segment`; `part`: the pass replay mode runs (`.encoder`, or `.rewind`).
+fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Part) !void {
     const st = state(f);
     const n: u32 = @intCast(ids.len);
     var sa = std.heap.ArenaAllocator.init(f.gpa);
@@ -430,14 +564,15 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
     const start = f.slot.pos;
     try reserve(f, start + n);
     // TF_DSV41_PF_4K: a segment past the forward's rows runs in the workspace (its own roles: block_prefill.ownCalls)
-    const big = st.k4 and st.ws_ok and n > f.opts.prefill_rows;
-    const o = if (big) k4Options(image_opts.segmentOptions(f, ids)) else image_opts.segmentOptions(f, ids);
-    const emitted = if (replay) block_prefill.emitReplay(a, f.cfg, f.widths, o, layers, n, @intCast(start), .encoder) else block_prefill.emitPrefill(a, f.cfg, f.widths, o, layers, n, @intCast(start), head);
+    const big = part != .rewind and st.k4 and st.ws_ok and n > f.opts.prefill_rows;
+    const own = image_opts.segmentOptions(f, ids);
+    const o = if (big) k4Options(own) else if (st.score != null) scoring.segmentOptions(own) else own;
+    const emitted = if (replay) block_prefill.emitReplay(a, f.cfg, f.widths, o, layers, n, @intCast(start), part) else block_prefill.emitPrefill(a, f.cfg, f.widths, o, layers, n, @intCast(start), head);
     const plain = emitted catch |e| {
         if (e == error.Unsupported) if (!quiet) log.warn("prefill: the {d}-row segment at {d} is not on the prefill path (block_prefill: Unsupported)", .{ n, start });
         return e;
     };
-    const cs = if (big) try block_prefill.ownCallsKeep(a, plain, K4.tag, &st.k4ws.keep) else plain;
+    const cs = try turns.own(&st.turns, a, if (big) try block_prefill.ownCallsKeep(a, plain, K4.tag, &st.k4ws.keep) else plain);
     if (big) try k4Acquire(f);
     // the glue reads the ids (embedding, Engram) and the pending window (positions)
     f.ids = ids;
@@ -450,19 +585,30 @@ fn segment(f: *Forward, ids: []const u32, head: bool) !void {
     if (big) {
         std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+        st.turns.lent = .{ .ctx = f, .swap = swapLent };
     }
     defer if (big) {
+        st.turns.lent = null;
         std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
     };
-    try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(n), false);
+    // TF_DSV41_LAYER_TURNS: in slices, the writing streams' rounds between them; a rewind pass reads rows, it is never cut
+    if (part == .encoder and replay) try turns.window(f, &st.turns, &st.long, start, cs, n) else try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
+    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(n), start, false);
     if (big) try commitRoles(f, n, 0, K4.tag, n) else try commit(f, n);
     // replay.encode: the stash's ids follow its rows (a segment that does not continue it starts it over)
     if (replay) f.slot.ced.extend(start, ids);
     f.last_rows = if (replay) 0 else n;
     st.taps_at = start;
     st.taps_rows = if (replay) 0 else n;
+}
+
+/// turns.Lent.swap: the forward's own send and gathered buffers in the workspace's place, or back.
+fn swapLent(ctx: *anyopaque) void {
+    const f: *Forward = @ptrCast(@alignCast(ctx));
+    const ws = &state(f).k4ws;
+    std.mem.swap(?cuda.DeviceBuffer, &f.send, &ws.send);
+    std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &ws.gathered);
 }
 
 /// Pool pages agreed before any device table upload or model launch, on the same stream as the program.
@@ -503,7 +649,7 @@ const stashCopy = pf_glue.stashCopy;
 const commit = pf_finish.commit;
 const commitAt = pf_finish.commitAt;
 const commitRoles = pf_finish.commitRoles;
-const tailOf = pf_finish.tailOf;
+pub const tailOf = pf_finish.tailOf;
 const ready = pf_glue.ready;
 const grow = pf_glue.grow;
 const copy = pf_glue.copy;

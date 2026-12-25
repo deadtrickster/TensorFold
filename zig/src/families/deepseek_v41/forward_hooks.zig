@@ -15,6 +15,9 @@ pub const Prefill = struct {
     promptMulti: *const fn (f: *Forward, segs: []const ft.MultiSeg) anyerror!void,
     finish: *const fn (f: *Forward) anyerror!void,
     finishMulti: *const fn (f: *Forward, slots: []const u32, out: []ft.Replayed) anyerror!void,
+    leave: *const fn (f: *Forward) anyerror!void, // the slot is being emptied: what its unfinished prompt holds goes back
+    /// TF_DSV41_PROMPT_LOGPROBS (forward_score.zig): `prompt` with every row's logits; `sink` on rank 0
+    scored: *const fn (f: *Forward, ids: []const u32, sink: ?*const @import("logprob_gpu.zig").Sink) anyerror!void,
     ahead: *const fn (f: *Forward) ?*std.ArrayList(u32), // the read-ahead ids' list; null: TF_DSV41_PREFETCH_AHEAD off
     replaying: *const fn (f: *const Forward) bool, // TF_DSV41_PREFILL=replay
     deinit: *const fn (f: *Forward) void,

@@ -46,10 +46,15 @@ pub const attn = struct {
         ring: c_int = 0,
         has_comp: c_int = 0,
         qrope: c_int = 0, // R1c (split_kernel only): q arrives un-rotated and is RoPE'd as it loads
+        flags: c_int = 0, // bit 0: a.po L2 discard; bit 1: SWA need==1 direct SMEM merge
+        woa_xh: u64 = 0, // fused merge->wo_a.xh [g][R][hpg][512] fp16 (0: write bf16 out)
+        woa_suh: [8]u64 = @splat(0),
+        woa_hpg: c_int = 0,
+        _pad_end: c_int = 0,
     };
 
     comptime {
-        std.debug.assert(@offsetOf(Args, "psh") == 144 and @offsetOf(Args, "sink") == 152 and @offsetOf(Args, "qrope") == 232 and @sizeOf(Args) == 240);
+        std.debug.assert(@offsetOf(Args, "psh") == 144 and @offsetOf(Args, "sink") == 152 and @offsetOf(Args, "qrope") == 232 and @offsetOf(Args, "woa_xh") == 240 and @offsetOf(Args, "woa_hpg") == 312 and @sizeOf(Args) == 320);
     }
 
     pub fn symbol(comptime kw: u32, comptime rows: bool, comptime hi: bool) [:0]const u8 {
@@ -84,9 +89,9 @@ pub const attn = struct {
         return tiles(h) * BMQ;
     }
 
-    /// Split<P>::SMEM: P 1 the same as attn_kernel's, P 4 the S rows' B pairs beside the PV slice.
+    /// Split<P>::SMEM: P 1 = 98,816 B, P 2 = 82,432 B (80.5 KiB local-full/remote-slice), P 4 = 100,864 B.
     pub fn splitSmem(p: u32) u32 {
-        return if (p == 4) 100864 else SMEM;
+        return if (p == 4) 100864 else if (p == 2) 82432 else SMEM;
     }
 
     /// The ticket's ranks a (row, head tile) once any launch splits: the ticket buffer must hold R tiles(H) * MAXP.
@@ -108,7 +113,7 @@ pub const attn = struct {
 pub const topk = struct {
     pub const NT = 512;
     pub const MAXCL = 8;
-    pub const MAXEPT = 31;
+    pub const MAXEPT = 45; // 8 x 512 x 45 = 184,320 keys (odd ept; dynamic smem 92,160 B + static 3,232 B <= 101,376 B)
 
     pub const Job = extern struct { s: u64 = 0, ss: i64 = 0, cand: u64 = 0, cs: i64 = 0, out: u64 = 0, os: i64 = 0, cnt: u64 = 0, nk: c_int = 0, k: c_int = 0, mode: c_int = 0, ept: c_int = 0 };
     pub const Args = extern struct { job: [2]Job, pos: u64 = 0, pos64: c_int = 0, ratio: c_int = 0, bs: c_int = 0 };
@@ -120,6 +125,8 @@ pub const topk = struct {
     pub const symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE";
     /// topk_b.cu (ours, TF_DSV41_INDEX_BOUND): topk_kernel with each row stopped at its own visible end, the same Args
     pub const symbol_b = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE";
+    /// topk_b.cu: a dense selection past MAXEPT entries a thread, no images kept (no dynamic shared memory), the same Args
+    pub const symbol_wide = "_ZN10dsv41_topk16topk_wide_kernelENS_4ArgsE";
 
     pub fn smem(ept: usize) u32 {
         return @intCast(NT * ept * 4);
@@ -175,6 +182,7 @@ pub const mhc = struct {
     }
 
     pub const coef_symbol = "_ZN9dsv41_mhc11coef_kernelENS_4ArgsE";
+    pub const proj_coef_symbol = "_ZN9dsv41_mhc16proj_coef_kernelENS_4ArgsE";
 
     /// (POST, COLL, MIX, ALL4, FN32) of dispatch's cases, by mode * 2 + fn32 (mode 3 ignores fn32).
     pub const instances = [_]struct { post: bool, coll: u32, mix: bool, all4: bool, fn32: bool }{
@@ -275,6 +283,7 @@ pub const rg = struct {
     pub const KMAX = 8;
     pub const GE_MAX = 512;
     pub const rts = [_]u32{ 1, 2, 4, 8, 16 };
+    pub const narrow_extra = [_][2]u32{ .{ 3, 4 }, .{ 5, 8 }, .{ 6, 8 }, .{ 9, 2 }, .{ 10, 2 }, .{ 12, 2 } };
     pub const wide = [_][2]u32{ .{ 8, 1 }, .{ 4, 1 }, .{ 8, 2 }, .{ 4, 2 } };
     pub const narrow = [_]u32{ 1, 2, 4, 8 };
 
@@ -294,6 +303,7 @@ pub const rg = struct {
         select: c_int = 0,
         scale: f32 = 0,
         kit: c_int = 0,
+        anchor_stride: c_int = 0,
         gid: u64 = 0,
         gcnt: u64 = 0,
         gmem: u64 = 0,
@@ -317,11 +327,29 @@ pub const rg = struct {
 
     comptime {
         std.debug.assert(@sizeOf(Prune) == 32);
-        std.debug.assert(@offsetOf(Args, "gid") == 96 and @offsetOf(Args, "group") == 128 and @offsetOf(Args, "prune") == 132 and @offsetOf(Args, "eps") == 164 and @sizeOf(Args) == 168);
+        std.debug.assert(@offsetOf(Args, "anchor_stride") == 92 and @offsetOf(Args, "gid") == 96 and @offsetOf(Args, "group") == 128 and @offsetOf(Args, "prune") == 132 and @offsetOf(Args, "eps") == 164 and @sizeOf(Args) == 168);
     }
 
     pub fn gemvSymbol(comptime rt: u32, comptime nw: u32, comptime ew: u32) [:0]const u8 {
         return std.fmt.comptimePrint("_ZN8dsv41_rg11gemv_kernelILi{d}ELi{d}ELi{d}EEEvNS_4ArgsE", .{ rt, nw, ew });
+    }
+
+    /// router_wide.cuh's block: rows (gemv_kernel<16, 8, 2>'s, so the same counters), experts, threads.
+    pub const wide_rows = 16;
+    pub const wide_experts = 32;
+    pub const wide_threads = 256;
+    pub const wide_symbol: [:0]const u8 = "_ZN8dsv41_rg11wide_kernelILi8EEEvNS_4ArgsE";
+
+    /// router_round.cuh's block: the whole round in one row tile, 8 experts, 16 warps.
+    pub const round_rows = 16;
+    pub const round_experts = 8;
+    pub const round_threads = 512;
+    pub const round_symbol: [:0]const u8 = "_ZN8dsv41_rg12round_kernelILi8ELi4EEEvNS_4ArgsE";
+
+    /// The launches TF_DSV41_ROUTER_ROUND takes: a fused round of 9 to 16 rows over the backbone's experts (the draft's 128 fill too
+    /// few blocks). To 8 rows narrow_kernel holds x in shared memory itself and is as fast.
+    pub fn roundTakes(a: Args, ew: u32) bool {
+        return ew == 0 and a.select != 0 and a.group != 0 and a.R > 8 and a.R <= round_rows and a.E > 256;
     }
 
     pub fn narrowSymbol(comptime rt: u32, comptime nw: u32) [:0]const u8 {
@@ -337,7 +365,13 @@ pub const rg = struct {
         if (a.select != 0 and cnt_len < (R + rt - 1) / rt) return error.Shape;
         const is_wide = (nw == 4 or nw == 8) and (ew == 1 or ew == 2);
         const is_narrow = ew == 0 and (nw == 1 or nw == 2 or nw == 4 or nw == 8);
-        if (std.mem.indexOfScalar(u32, &rts, rt) == null or !(is_wide or is_narrow)) return error.Unsupported;
+        const extra_ok = blk: {
+            if (ew != 0) break :blk false;
+            for (narrow_extra) |p| if (p[0] == rt and p[1] == nw) break :blk true;
+            break :blk false;
+        };
+        const rt_ok = (std.mem.indexOfScalar(u32, &rts, rt) != null and (is_wide or is_narrow)) or extra_ok;
+        if (!rt_ok) return error.Unsupported;
         if (a.group != 0 and (a.select == 0 or !is_narrow or R > rt or a.GE < 1 or a.GE > GE_MAX)) return error.Shape;
     }
 };
@@ -346,6 +380,15 @@ pub const rg = struct {
 
 pub const pfd = struct {
     pub const k2s = [_]u32{ 8, 10, 12, 16 };
+    /// The widths the 8-bit GEMM is built for (tf_exl3_pfd_fp8[_lanes]_k<K2>), and a width's place among them (and among `k2s`).
+    pub const fp8_k2s = [_]u32{ 8, 10, 12 };
+    pub fn fp8Slot(k2: u32) ?usize {
+        return std.mem.indexOfScalar(u32, &fp8_k2s, k2);
+    }
+    /// Its shared memory: two stages of 128 x 64 bytes of rows and 4 x 8 tiles of words, two buffers of decoded fragments.
+    pub fn fp8Smem(k2: u32) u32 {
+        return 2 * (128 * 64 + 4 * 8 * (4 * k2) * 4) + 2 * (4 * 8 * 32 * 8);
+    }
     /// DSV41_PFD_CFGS: (BM, WM, WN, KS, NST) by id.
     pub const cfgs = [_][5]u32{ .{ 128, 2, 4, 2, 3 }, .{ 128, 2, 4, 2, 4 }, .{ 128, 4, 2, 2, 3 }, .{ 64, 2, 2, 2, 4 }, .{ 64, 1, 4, 2, 4 }, .{ 128, 2, 4, 2, 2 }, .{ 32, 1, 4, 2, 4 }, .{ 256, 4, 2, 2, 3 } };
     pub const OutType = enum(c_int) { f16 = 0, bf16 = 1, f32 = 2 };
@@ -410,23 +453,15 @@ pub const pfd = struct {
         if (a.group < 1 or a.group > 1024) return error.Shape;
     }
 
-    /// pfdense.heuristic (no sweep table): the largest row tile whose last wave is not mostly empty.
+    /// pfdense.heuristic (no sweep table): largest BM that fills >= 1 wave of `sms` (smaller BM multiplies EXL3
+    /// weight decode/bandwidth 2-4x); at K2=10 prefer NST=2 (cfg 5, 37.9 KiB SMEM) over NST=3 (cfg 0, 48.6 KiB)
+    /// so two blocks/SM fit cleanly inside GB10's 101 KiB SMEM+L1 budget (0 diffs, 8-57% faster across K2=10).
     pub fn heuristic(k: usize, n: usize, k2: u32, m: usize, sms: usize) [2]usize {
         const nb = n / 128;
-        var best: ?usize = null;
-        var best_eff: f64 = -1.0;
-        for ([_]usize{ 0, 3, 6 }) |cfg| {
-            if (k % (16 * cfgs[cfg][3]) != 0) continue;
-            const bm = cfgs[cfg][0];
-            const blocks: usize = if (2 * (smem(cfg, k2) + 1024) <= 102400) 2 else 1;
-            const ctas = ((m + bm - 1) / bm) * nb;
-            const slots = sms * blocks;
-            const eff = @as(f64, @floatFromInt(ctas)) / @as(f64, @floatFromInt(((ctas + slots - 1) / slots) * slots));
-            if (eff > best_eff + 0.10) {
-                best = cfg;
-                best_eff = eff;
-            }
-        }
-        return .{ best orelse 0, 8 };
+        const c128: usize = if (k2 == 10) 5 else 0;
+        if (k % (16 * cfgs[c128][3]) == 0 and ((m + 127) / 128) * nb >= sms) return .{ c128, 8 };
+        if (k % (16 * cfgs[4][3]) == 0 and ((m + 63) / 64) * nb >= sms) return .{ 4, 8 };
+        if (k % (16 * cfgs[6][3]) == 0) return .{ 6, 8 };
+        return .{ c128, 8 };
     }
 };

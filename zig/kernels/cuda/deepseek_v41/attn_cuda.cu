@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include "common/qmm_frag.cuh"
 
 namespace dsv41_attn {
@@ -42,7 +43,13 @@ struct Args {
     int* ticket;                                  // [R, ceil(H / 16)] (self-cleaning)
     int R, H, ring, has_comp;
     int qrope;                                    // split_kernel: q arrives un-rotated, RoPE'd as it loads
+    int flags;                                    // bit 0: a.po L2 discard; bit 1: SWA need==1 direct SMEM merge
+    half* woa_xh;                                 // fused merge->wo_a.xh [g][R][hpg][512] fp16 (null: write bf16 out)
+    const half* woa_suh[8];                       // per-group wo_a.{gi}.suh [hpg * 512] fp16
+    int woa_hpg;                                  // heads per wo_a group (H / g)
+    int _pad_end;
 };
+static_assert(sizeof(Args) == 320, "dsv41_attn::Args ABI");
 
 __device__ __forceinline__ float ex2(float x) {
     float y;
@@ -420,6 +427,10 @@ cudaError_t launch_one(const Args& a, cudaStream_t stream) {
 }
 
 #include "attn_split.cuh"
+#include "attn_pf.cuh"
+#include "attn_wr.cuh"
+#include "attn_wh.cuh"
+#include "attn_rms2.cuh"
 
 template <int KW, bool ROWS, bool HAS_HI, int P>
 cudaError_t launch_split(const Args& a, cudaStream_t stream) {
@@ -459,10 +470,11 @@ template <int P> inline cudaError_t dispatch_split(const Args& a, int kw, bool r
     }
 }
 
-// split: 0 attn_kernel (the default launch), 1 / 4 split_kernel with that many CTAs a chunk (the same bits)
+// split: 0 attn_kernel (the default launch), 1 / 2 / 4 split_kernel with that many CTAs a chunk (the same bits)
 inline cudaError_t dispatch(const Args& a, int kw, bool rows, bool has_hi, cudaStream_t stream, int split = 0) {
     if (a.R < 1 || a.H % BMQ || a.ring < WINDOW || (a.ring & (a.ring - 1))) return cudaErrorInvalidValue;
     if (split == 1) return dispatch_split<1>(a, kw, rows, has_hi, stream);
+    if (split == 2) return dispatch_split<2>(a, kw, rows, has_hi, stream);
     if (split == 4) return dispatch_split<4>(a, kw, rows, has_hi, stream);
     if (split != 0) return cudaErrorInvalidValue;
     switch ((kw == 4 ? 4 : 0) + (rows ? 2 : 0) + (has_hi ? 1 : 0)) {
@@ -555,6 +567,14 @@ template __global__ void dsv41_attn::split_kernel<4, false, false, 1>(dsv41_attn
 template __global__ void dsv41_attn::split_kernel<4, false, true, 1>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, false, 1>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, true, 1>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<2, false, false, 2>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<2, false, true, 2>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<2, true, false, 2>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<2, true, true, 2>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<4, false, false, 2>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<4, false, true, 2>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<4, true, false, 2>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<4, true, true, 2>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, false, false, 4>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, false, true, 4>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, true, false, 4>(dsv41_attn::Args);
@@ -571,6 +591,14 @@ template __global__ void dsv41_attn::split_kernel<4, false, false, 17>(dsv41_att
 template __global__ void dsv41_attn::split_kernel<4, false, true, 17>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, false, 17>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, true, 17>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<2, false, false, 18>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<2, false, true, 18>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<2, true, false, 18>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<2, true, true, 18>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<4, false, false, 18>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<4, false, true, 18>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<4, true, false, 18>(dsv41_attn::Args);
+template __global__ void dsv41_attn::split_kernel<4, true, true, 18>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, false, false, 20>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, false, true, 20>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<2, true, false, 20>(dsv41_attn::Args);
@@ -579,3 +607,28 @@ template __global__ void dsv41_attn::split_kernel<4, false, false, 20>(dsv41_att
 template __global__ void dsv41_attn::split_kernel<4, false, true, 20>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, false, 20>(dsv41_attn::Args);
 template __global__ void dsv41_attn::split_kernel<4, true, true, 20>(dsv41_attn::Args);
+// TF_DSV41_ATTN_PF_CUDA: attention when a prompt is read (kernels_attn_pf.zig), window only / chosen keys and window
+extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_swa(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<false>(a); }
+extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_comp(dsv41_attn::PfArgs a) { dsv41_attn::pf_body<true>(a); }
+// TF_DSV41_ATTN_PF_X8: the same with the output rotated and in 8 bits for wo_a, tf_exl3_pfd_rot_quant_e4m3's bytes
+extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_swa_x8(dsv41_attn::PfArgs a, dsv41_attn::PfX8 o) { dsv41_attn::pf_body<false, true>(a, o); }
+extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) tf_dsv41_attn_pf_comp_x8(dsv41_attn::PfArgs a, dsv41_attn::PfX8 o) { dsv41_attn::pf_body<true, true>(a, o); }
+// TF_DSV41_ATTN_RMS2_CUDA: q_norm (1,280 wide) and kv_norm (512) of a prompt's rows (kernels_attn_rms2.zig)
+extern "C" __global__ void __launch_bounds__(dsv41_attn::RMS2_NT) tf_dsv41_attn_rms2(dsv41_attn::Rms2Args a) { dsv41_attn::rms2_body<1280, 512>(a); }
+// TF_DSV41_ATTN_WRITE: a written round's attention with chosen keys (kernels_attn_wr.zig), one chat / several (_rows).
+// _cl: a row's five blocks one cluster, the partials stay in shared memory; else through global memory, the last block merges
+#define TF_ATTN_WR(NAME, ROWS, CL) \
+    extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) NAME(dsv41_attn::Args a) { dsv41_attn::wr_body<ROWS, CL>(a); }
+TF_ATTN_WR(tf_dsv41_attn_wr_cl, false, true)
+TF_ATTN_WR(tf_dsv41_attn_wr_cl_rows, true, true)
+TF_ATTN_WR(tf_dsv41_attn_wr, false, false)
+TF_ATTN_WR(tf_dsv41_attn_wr_rows, true, false)
+#undef TF_ATTN_WR
+// TF_DSV41_ATTN_WRITE_FEW: the same for 1 to 4 rows, 16 heads a block; _4: a row is four clusters of five (half the columns each), _2: two
+#define TF_ATTN_WH(NAME, ROWS, CS) \
+    extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) NAME(dsv41_attn::Args a) { dsv41_attn::wh_body<ROWS, CS>(a); }
+TF_ATTN_WH(tf_dsv41_attn_wh_4, false, 2)
+TF_ATTN_WH(tf_dsv41_attn_wh_4_rows, true, 2)
+TF_ATTN_WH(tf_dsv41_attn_wh_2, false, 1)
+TF_ATTN_WH(tf_dsv41_attn_wh_2_rows, true, 1)
+#undef TF_ATTN_WH

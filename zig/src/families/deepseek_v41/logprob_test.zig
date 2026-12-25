@@ -107,3 +107,17 @@ test "DeepSeek logprobs: large offsets, minus infinity, ties and malformed head 
     try std.testing.expectError(error.LogprobRow, lp.score(&.{0}, 1, 1));
     try std.testing.expectError(error.LogprobRow, lp.score(&.{0}, 0, 21));
 }
+
+test "prompt score: a hand-worked negative log-likelihood" {
+    // three tokens with weights 1, 2 and 5: probabilities 1/8, 2/8, 5/8, whatever constant the head adds
+    const values = [_]f32{ 10, 10 + @log(2.0), 10 + @log(5.0) };
+    var sum: f64 = 0;
+    for ([_]u32{ 2, 1, 0 }, [_]f64{ 0.625, 0.25, 0.125 }, [_]u32{ 1, 2, 3 }) |token, p, rank| {
+        const row = try lp.score(&values, token, 1);
+        try std.testing.expectApproxEqAbs(@log(p), @as(f64, row.logprob), 1e-6);
+        try std.testing.expectEqual(rank, row.rank);
+        sum -= row.logprob;
+    }
+    // -(ln 5/8 + ln 2/8 + ln 1/8) / 3 = ln(512 / 10) / 3
+    try std.testing.expectApproxEqAbs(@log(51.2) / 3.0, sum / 3.0, 1e-6);
+}

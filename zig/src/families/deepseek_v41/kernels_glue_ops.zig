@@ -92,6 +92,323 @@ pub fn dsCandidates(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize,
     try o.go(f, .{ rows, 1, 1 }, 1024, 0, null, &a);
 }
 
+/// Parallel 2-stage DSpark candidates (parts=8 -> 40 CTAs at C=1, bit-identical to dsCandidates).
+pub fn dsCandidatesFast(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, scratch: u64, out: u64) !void {
+    const fp = o.f.ds_cands_part orelse return dsCandidates(o, lg, ld, rows, V, k, id0, out);
+    const fm = o.f.ds_cands_merge orelse return dsCandidates(o, lg, ld, rows, V, k, id0, out);
+    if (k < 1 or k > glue.ds_cands_max or V < 1) return error.Shape;
+    if (rows == 0) return;
+    const parts: usize = 8;
+    if (V < 4096 or parts * k > 1024 or scratch == 0) return dsCandidates(o, lg, ld, rows, V, k, id0, out);
+    var a1: cuda.Args = .{};
+    a1.add(lg);
+    a1.add(@as(i64, @intCast(ld)));
+    a1.add(@as(i32, @intCast(V)));
+    a1.add(@as(i32, @intCast(k)));
+    a1.add(@as(i32, @intCast(parts)));
+    a1.add(scratch);
+    try o.go(fp, .{ parts, rows, 1 }, 256, 0, null, &a1);
+    var a2: cuda.Args = .{};
+    a2.add(lg);
+    a2.add(@as(i64, @intCast(ld)));
+    a2.add(@as(i32, @intCast(V)));
+    a2.add(@as(i32, @intCast(k)));
+    a2.add(@as(i32, @intCast(id0)));
+    a2.add(@as(i32, @intCast(parts)));
+    a2.add(scratch);
+    a2.add(out);
+    try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
+}
+
+/// Full-vocab Markov scoring for step step_i across S <= 4 slots (0048/0049/0052b FULL3/FULL5 + compact).
+pub fn dsMarkovScoresFull(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_slots: usize, width: usize, logit_width: usize, step_i: usize, vocab: u32, row_ids: u64, prev_toks: u64, w1: u64, w2: u64, markov_rank: u32, alpha: f32, beta: f32, out_scores: u64) !void {
+    const f = o.f.ds_markov_scores_full orelse return error.NoMarkovFull;
+    if (n_slots == 0 or n_slots > 4 or V == 0 or logit_width == 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(lg);
+    a.add(@as(i64, @intCast(ld)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(id0)));
+    a.add(@as(c_int, @intCast(n_slots)));
+    a.add(@as(c_int, @intCast(width)));
+    a.add(@as(c_int, @intCast(logit_width)));
+    a.add(@as(c_int, @intCast(step_i)));
+    a.add(@as(c_int, @intCast(vocab)));
+    a.add(row_ids);
+    a.add(prev_toks);
+    a.add(w1);
+    a.add(w2);
+    a.add(@as(c_int, @intCast(markov_rank)));
+    a.add(alpha);
+    a.add(beta);
+    a.add(out_scores);
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// One-time rank-local packer: BF16 W2 -> E4M3 q[V, R_mk] + UE8M0 scales[(V+31)/32, R_mk/32] (0070).
+pub fn dsMarkovPackFp8(o: Ops, w2: u64, id0: u32, V: usize, vocab: u32, markov_rank: u32, out_q: u64, out_s: u64) !void {
+    const f = o.f.ds_markov_pack_fp8 orelse return error.NoMarkovFp8;
+    if (V == 0 or markov_rank == 0 or (markov_rank & 31) != 0) return error.Shape;
+    const n_vblk = (V + 31) / 32;
+    const n_kblk = @as(usize, markov_rank) / 32;
+    const n_blks = n_vblk * n_kblk;
+    var a: cuda.Args = .{};
+    a.add(w2);
+    a.add(@as(c_int, @intCast(id0)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(vocab)));
+    a.add(@as(c_int, @intCast(markov_rank)));
+    a.add(out_q);
+    a.add(out_s);
+    try o.go(f, .{ (n_blks + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// The drafter's head in two steps (0311, ds_head2.cuh): the model width its kernels are built for, and the bytes of a word.
+pub const head2_k = 5120;
+/// 2-bit code with its steps (sixteen words side by side), 4-bit rest, the rest's steps.
+pub const head2_word = [3]u64{ head2_k / 4 + head2_k / 64, head2_k / 2, head2_k / 64 };
+/// Words packed at a time at the start (whole blocks of 128).
+pub const head2_slice = 2048;
+/// Shared memory the coarse read takes a row: 80 groups of 64 inputs in 8 bits with their step and sum.
+pub const head2_row_shared: u32 = head2_k / 64 * (64 + 8);
+/// Blocks of the coarse read, eight 16-word tiles at a time each: one an SM of a Spark, the best of six counts from 9 rows on (kit khead2: 0.499 ms
+/// against 0.555 at 144 blocks), level with the others below.
+pub const head2_blocks = 48;
+
+/// The copy, one allocation, its parts in head2_word's order; `V` a whole number of 128.
+pub const Head2 = struct {
+    ptr: u64,
+    V: usize,
+
+    pub fn bytes(V: usize) u64 {
+        return V * (head2_word[0] + head2_word[1] + head2_word[2]);
+    }
+    /// Part `i`'s first byte at word `v` (a multiple of 16).
+    pub fn at(h: Head2, i: usize, v: usize) u64 {
+        var p = h.ptr;
+        for (head2_word[0..i]) |w| p += w * h.V;
+        return p + head2_word[i] * v;
+    }
+};
+
+/// Words [v, v + n) of the copy from their unpacked EXL3 weights `wq` [K, n] f16; `turned` [n, K] f32 is scratch, `bad` an i32 count.
+pub fn dsHead2Slice(o: Ops, wq: u64, svh: u64, turned: u64, h: Head2, v: usize, n: usize, bad: u64) !void {
+    const ft = o.f.ds_head2_turn orelse return error.NoHead2;
+    const fp = o.f.ds_head2_pack orelse return error.NoHead2;
+    if (n == 0 or n % 128 != 0 or v + n > h.V) return error.Shape;
+    var a: cuda.Args = .{};
+    for ([_]u64{ wq, svh + 2 * v, turned }) |x| a.add(x);
+    a.add(@as(c_int, @intCast(n)));
+    try o.go(ft, .{ n / 128, head2_k / 4, 1 }, 128, 0, null, &a);
+    var b: cuda.Args = .{};
+    b.add(turned);
+    for (0..3) |i| b.add(h.at(i, v));
+    b.add(@as(c_int, @intCast(n)));
+    b.add(bad);
+    try o.go(fp, .{ (n * (head2_k / 64) + 7) / 8, 1, 1 }, 256, 0, null, &b);
+}
+
+/// The coarse read: out [rows, V] f32 from the head's rotated inputs xh [rows, K] f16.
+pub fn dsHead2Scan(o: Ops, xh: u64, h: Head2, out: u64, rows: usize) !void {
+    if (rows == 0 or rows > 16) return error.Shape;
+    const f = (if (rows > 8) o.f.ds_head2_scan16 else o.f.ds_head2_scan8) orelse return error.NoHead2;
+    var a: cuda.Args = .{};
+    for ([_]u64{ xh, h.at(0, 0), out }) |x| a.add(x);
+    a.add(@as(i64, @intCast(h.V)));
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(h.V)));
+    try o.go(f, .{ head2_blocks, 1, 1 }, 256, head2_row_shared * @as(u32, if (rows > 8) 16 else 8), null, &a);
+}
+
+/// The second read: in `scores` [slots, V] after the Markov sum of step `step_i`, the best four of every 2,048 words get all six bits.
+pub fn dsHead2Again(o: Ops, scores: u64, base: u64, xh: u64, h: Head2, slots: usize, logit_width: usize, step_i: usize, alpha: f32) !void {
+    const f = o.f.ds_head2_again orelse return error.NoHead2;
+    if (slots == 0 or slots > 4 or step_i >= logit_width) return error.Shape;
+    var a: cuda.Args = .{};
+    for ([_]u64{ scores, base }) |x| a.add(x);
+    a.add(@as(i64, @intCast(h.V)));
+    a.add(xh);
+    for (0..3) |i| a.add(h.at(i, 0));
+    for ([_]usize{ h.V, logit_width, step_i }) |x| a.add(@as(c_int, @intCast(x)));
+    a.add(alpha);
+    try o.go(f, .{ (h.V + 2047) / 2048, slots, 1 }, 256, 0, null, &a);
+}
+
+/// FP8 E4M3+UE8M0 full-vocab Markov scoring for step step_i across S <= 4 slots (0070).
+pub fn dsMarkovScoresFullFp8(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_slots: usize, width: usize, logit_width: usize, step_i: usize, vocab: u32, row_ids: u64, prev_toks: u64, w1: u64, w2_q: u64, w2_s: u64, markov_rank: u32, alpha: f32, beta: f32, out_scores: u64) !void {
+    const f = o.f.ds_markov_scores_full_fp8 orelse return error.NoMarkovFp8;
+    if (n_slots == 0 or n_slots > 4 or V == 0 or logit_width == 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(lg);
+    a.add(@as(i64, @intCast(ld)));
+    a.add(@as(c_int, @intCast(V)));
+    a.add(@as(c_int, @intCast(id0)));
+    a.add(@as(c_int, @intCast(n_slots)));
+    a.add(@as(c_int, @intCast(width)));
+    a.add(@as(c_int, @intCast(logit_width)));
+    a.add(@as(c_int, @intCast(step_i)));
+    a.add(@as(c_int, @intCast(vocab)));
+    a.add(row_ids);
+    a.add(prev_toks);
+    a.add(w1);
+    a.add(w2_q);
+    a.add(w2_s);
+    a.add(@as(c_int, @intCast(markov_rank)));
+    a.add(alpha);
+    a.add(beta);
+    a.add(out_scores);
+    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Vision row fill on rank 0 (0074).
+pub fn visionFill(o: Ops, ids: u64, n: usize, vbase: i64, src_rows: u64, n_src: usize, D: usize, dst_rows: u64) !void {
+    const f = o.f.vision_fill orelse return error.NoVisionKernel;
+    if (n == 0 or n_src == 0 or (D & 7) != 0) return;
+    var a: cuda.Args = .{};
+    a.add(ids);
+    a.add(@as(c_int, @intCast(n)));
+    a.add(vbase);
+    a.add(src_rows);
+    a.add(@as(c_int, @intCast(n_src)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(dst_rows);
+    try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Engram image keep mask (0074).
+pub fn imageKeep(o: Ops, ids: u64, n: usize, vbase: i64, keep: u64) !void {
+    const f = o.f.image_keep orelse return error.NoVisionKernel;
+    if (n == 0) return;
+    var a: cuda.Args = .{};
+    a.add(ids);
+    a.add(@as(c_int, @intCast(n)));
+    a.add(vbase);
+    a.add(keep);
+    try o.go(f, .{ (n + 255) / 256, 1, 1 }, 256, 0, null, &a);
+}
+
+/// MoE bias_vl row split (0074).
+pub fn imageSplit(o: Ops, x: u64, map: u64, n: usize, D: usize, xi: u64, xt: u64) !void {
+    const f = o.f.image_split orelse return error.NoVisionKernel;
+    if (n == 0 or (D & 7) != 0) return;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(map);
+    a.add(@as(c_int, @intCast(n)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(xi);
+    a.add(xt);
+    try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
+}
+
+/// MoE bias_vl row merge (0074).
+pub fn imageMerge(o: Ops, pi: u64, pt: u64, map: u64, n: usize, D: usize, out: u64) !void {
+    const f = o.f.image_merge orelse return error.NoVisionKernel;
+    if (n == 0 or (D & 7) != 0) return;
+    var a: cuda.Args = .{};
+    a.add(pi);
+    a.add(pt);
+    a.add(map);
+    a.add(@as(c_int, @intCast(n)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(out);
+    try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Out-of-place bit-exact row compaction [S, W] -> [S, J] after final DSpark attention (0052b).
+pub fn dsCompactFinal(o: Ops, src_part: u64, dst_part: u64, src_x: u64, dst_x: u64, src_pre: u64, dst_pre: u64, src_post: u64, dst_post: u64, src_comb: u64, dst_comb: u64, S: usize, W: usize, J: usize, D: usize) !void {
+    const f = o.f.ds_compact_final orelse return error.NoCompactFinal;
+    if (S == 0 or J == 0 or J >= W or (D & 7) != 0) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(src_part);
+    a.add(dst_part);
+    a.add(src_x);
+    a.add(dst_x);
+    a.add(src_pre);
+    a.add(dst_pre);
+    a.add(src_post);
+    a.add(dst_post);
+    a.add(src_comb);
+    a.add(dst_comb);
+    a.add(@as(c_int, @intCast(S)));
+    a.add(@as(c_int, @intCast(W)));
+    a.add(@as(c_int, @intCast(J)));
+    a.add(@as(c_int, @intCast(D)));
+    try o.go(f, .{ 4, S * J, 1 }, 256, 0, null, &a);
+}
+
+/// Parallel 2-stage DSpark candidates with Pos-0 Markov rescue (union or full-vocab) + wide tail packing (0041 + 0044).
+pub fn dsCandidatesFastMarkov(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, parts: usize, scratch: u64, out: u64, row_ids: u64, width: usize, vocab: u32, w1: u64, w2: u64, markov_rank: u32, alpha: f32, beta: f32, anchor_mode: u8, anchor_scores: u64, tail_k: usize, tail_out: u64) !void {
+    const fp = o.f.ds_cands_part orelse return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+    const fm = o.f.ds_cands_merge_markov orelse return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+    if (k < 1 or k > glue.ds_cands_max or V < 1) return error.Shape;
+    if (rows == 0) return;
+    if (V < 4096 or parts == 0 or parts * k > 2048 or scratch == 0) return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+    const n_slots: usize = if (width > 0) (rows / width) else 0;
+    const use_full = (anchor_mode == 2 and anchor_scores != 0 and width > 0 and n_slots > 0 and n_slots <= 16 and
+        o.f.ds_markov_anchor_scores != null and o.f.ds_cands_part_anchor != null and row_ids != 0 and w1 != 0 and w2 != 0);
+    if (use_full) {
+        var a0: cuda.Args = .{};
+        a0.add(lg);
+        a0.add(@as(i64, @intCast(ld)));
+        a0.add(@as(c_int, @intCast(V)));
+        a0.add(@as(c_int, @intCast(id0)));
+        a0.add(row_ids);
+        a0.add(@as(c_int, @intCast(width)));
+        a0.add(@as(c_int, @intCast(n_slots)));
+        a0.add(@as(c_int, @intCast(vocab)));
+        a0.add(w1);
+        a0.add(w2);
+        a0.add(@as(c_int, @intCast(markov_rank)));
+        a0.add(alpha);
+        a0.add(beta);
+        a0.add(anchor_scores);
+        try o.go(o.f.ds_markov_anchor_scores.?, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a0);
+
+        var a1: cuda.Args = .{};
+        a1.add(lg);
+        a1.add(@as(i64, @intCast(ld)));
+        a1.add(@as(c_int, @intCast(V)));
+        a1.add(@as(c_int, @intCast(k)));
+        a1.add(@as(c_int, @intCast(parts)));
+        a1.add(@as(c_int, @intCast(width)));
+        a1.add(anchor_scores);
+        a1.add(scratch);
+        try o.go(o.f.ds_cands_part_anchor.?, .{ parts, rows, 1 }, 256, 0, null, &a1);
+    } else {
+        var a1: cuda.Args = .{};
+        a1.add(lg);
+        a1.add(@as(i64, @intCast(ld)));
+        a1.add(@as(c_int, @intCast(V)));
+        a1.add(@as(c_int, @intCast(k)));
+        a1.add(@as(c_int, @intCast(parts)));
+        a1.add(scratch);
+        try o.go(fp, .{ parts, rows, 1 }, 256, 0, null, &a1);
+    }
+    const skip_mk: c_int = if (use_full or anchor_mode == 0) 1 else 0;
+    var a2: cuda.Args = .{};
+    a2.add(lg);
+    a2.add(@as(i64, @intCast(ld)));
+    a2.add(@as(c_int, @intCast(V)));
+    a2.add(@as(c_int, @intCast(k)));
+    a2.add(@as(c_int, @intCast(id0)));
+    a2.add(@as(c_int, @intCast(parts)));
+    a2.add(scratch);
+    a2.add(out);
+    a2.add(row_ids);
+    a2.add(@as(c_int, @intCast(width)));
+    a2.add(@as(c_int, @intCast(vocab)));
+    a2.add(w1);
+    a2.add(w2);
+    a2.add(@as(c_int, @intCast(markov_rank)));
+    a2.add(alpha);
+    a2.add(beta);
+    a2.add(skip_mk);
+    a2.add(@as(c_int, @intCast(tail_k)));
+    a2.add(tail_out);
+    try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
+}
+
 /// DSpark's one-slot statics from the device pick `pick` into "w.ds.i64" / "w.ds.i32" at offsets `off`.
 pub fn dsStage(o: Ops, pick: u64, nw: usize, s64: u64, s32: u64, n: usize, W: usize, ring: usize, valid: u64, noise: u32, off: [6]i64) !void {
     const f = o.f.ds_stage orelse return error.Unsupported;
@@ -329,4 +646,43 @@ pub fn carry(o: Ops, src: u64, ld: usize, accepted: u64, row: usize, cols: usize
     a.add(@as(c_int, @intCast(cols)));
     a.add(out);
     try o.glueGo(.carry, cols, &a);
+}
+
+/// Short-context exact visible-prefix selection (0050): sel[r, j] = j < nvis ? j : -1, cnt[r] = nvis.
+pub fn iotaVis(o: Ops, sel: u64, cnt: u64, pos64: u64, rows: usize, K: usize, ratio: u32) !void {
+    const f = o.f.iota_vis orelse return error.Unsupported;
+    if (rows == 0) return;
+    if (ratio < 1 or K < 1) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(sel);
+    a.add(cnt);
+    a.add(pos64);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(K)));
+    a.add(@as(c_int, @intCast(ratio)));
+    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
+}
+
+/// Native sm_121 Engram _fuse_dec epilogue (0114b: TF_DSV41_CUDA_FUSE_DEC).
+pub fn engramFuseDec(o: Ops, x: u64, x_stride: i64, kv: u64, kv_stride: i64, qk: u64, keep: u64, gate: u64, rows: usize, D: usize, eps: f32, clamp: f32, sqrt_d: f32, has_keep: bool, has_gate: bool) !void {
+    const f = o.f.engram_fuse_dec orelse return error.Unsupported;
+    if (rows == 0) return;
+    if (D == 0 or (D & 7) != 0 or x_stride < @as(i64, @intCast(4 * D)) or kv_stride < @as(i64, @intCast(5 * D))) return error.Shape;
+    if ((has_keep and keep == 0) or (has_gate and gate == 0)) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(x_stride);
+    a.add(kv);
+    a.add(kv_stride);
+    a.add(qk);
+    a.add(keep);
+    a.add(gate);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(eps);
+    a.add(clamp);
+    a.add(sqrt_d);
+    a.add(@as(c_int, @intFromBool(has_keep)));
+    a.add(@as(c_int, @intFromBool(has_gate)));
+    try o.go(f, .{ 4, rows, 1 }, 128, 0, null, &a);
 }

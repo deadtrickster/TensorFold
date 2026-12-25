@@ -34,7 +34,7 @@ pub fn clusterSplits(tab: LinTable, m: usize) ?u32 {
     if (m < 1 or m > 32 or tab.n < 1) return null;
     const sk = tab.s[0].SK;
     if (sk < 2 or sk > 8) return null;
-    for (tab.s[0..@intCast(tab.n)]) |x| if (x.SK != sk or @mod(x.p0, sk) != 0) return null;
+    for (tab.s[0..@intCast(tab.n)]) |x| if (x.SK != sk or @mod(x.p0, sk) != 0 or x.rot_suh != 0) return null; // lanesc_kernel has no fused rotation (0033)
     return @intCast(sk);
 }
 

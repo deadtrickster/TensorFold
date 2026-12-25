@@ -378,6 +378,55 @@ test "TF_DSV41_GM_GU2: 0 / 1, and a 4,096-row segment's gate / up at GU2 over it
     }
 }
 
+test "TF_DSV41_GM_FP8_WIDE: the reader, and from its rows on gate / up and down of the 8-bit experts over one 128-member plan, every other call unchanged" {
+    Fake.pairs = &.{};
+    try testing.expectEqual(@as(i64, 0), try pk.gmFp8Wide(&Fake.get));
+    Fake.pairs = &.{.{ "TF_DSV41_GM_FP8_WIDE", "4096" }};
+    try testing.expectEqual(@as(i64, 4096), try pk.gmFp8Wide(&Fake.get));
+    for ([_][]const u8{ "1", "4100", "32768", "yes" }) |v| {
+        Fake.pairs = &.{.{ "TF_DSV41_GM_FP8_WIDE", v }};
+        try testing.expectError(error.InvalidEnvironment, pk.gmFp8Wide(&Fake.get));
+    }
+    Fake.pairs = &.{};
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(aa);
+    const layers = [_]u32{ 1, 2, 3 };
+    const base: block.Options = .{ .gm_v2 = .one, .limit = 1 << 16, .rope_rows = (1 << 16) + 2048, .pf4k = true, .prefill_rows = 4096, .pf_moe_bf16_y = true };
+    for ([_]i64{ 2048, 4096 }) |n| for ([_]bool{ true, false }) |bytes| {
+        var o = base;
+        o.pf_moe_bf16_y = bytes;
+        const off = try bp.emitPrefill(aa, &cfg, &w, o, &layers, n, 0, false);
+        o.gm_fp8_wide = 4096;
+        const wide = try bp.emitPrefill(aa, &cfg, &w, o, &layers, n, 0, false);
+        if (n < 4096 or !bytes) { // too few rows, or outputs in FP32: the switch changes nothing
+            try sameCalls(off, wide, 1);
+            continue;
+        }
+        try testing.expectEqual(off.len, wide.len);
+        var seen = [3]usize{ 0, 0, 0 };
+        for (off, wide) |a, b| {
+            try testing.expectEqualStrings(a.name, b.name);
+            const kind: usize = if (std.mem.eql(u8, b.name, "glue.gm_plan")) 0 else if (std.mem.eql(u8, b.name, "tf_dsv41_x3gm_v1.gateup2")) 1 else if (std.mem.eql(u8, b.name, "tf_dsv41_x3gm_v1.down2")) 2 else {
+                for (a.args, b.args) |x, y| try testing.expectEqualDeep(x.arg, y.arg);
+                continue;
+            };
+            seen[kind] += 1;
+            // only the pass size, or the kernel, differs: the plan's roles and their sizes stay, so any shorter piece fits them
+            const own = ([3]usize{ 8, 18, 13 })[kind];
+            for (a.args, b.args, 0..) |x, y, i| {
+                if (i == own) {
+                    try testing.expectEqual(([3]i64{ 64, 1, 0 })[kind], x.arg.i);
+                    try testing.expectEqual(([3]i64{ 128, 2, 1 })[kind], y.arg.i);
+                } else try testing.expectEqualDeep(x.arg, y.arg);
+            }
+        }
+        for (seen) |s| try testing.expectEqual(layers.len, s);
+    };
+}
+
 test {
     _ = @import("index_scratch_test.zig");
     _ = @import("request_admission_test.zig");

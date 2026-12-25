@@ -8,8 +8,9 @@ const Arg = calls.Arg;
 const Emitter = block.Emitter;
 const Norm = block.Emitter.Norm;
 
-/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 31 entries a selection runs the Triton dtopk instead.
-const topk_max_ept: i64 = 31;
+/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 45 entries (184,320 keys) a selection runs the Triton dtopk instead,
+/// or with `index_bound` topk_b.cu's topk_wide_kernel.
+const topk_max_ept: i64 = 45;
 
 /// topk.plan: (cluster CTAs, entries a thread) for `nk` entries.
 fn topkPlan(nk: i64, cl_in: ?i64) [2]i64 {
@@ -34,13 +35,45 @@ pub fn ticketLen(e: *const Emitter) i64 {
     return if (e.o.r1 or e.o.r1_sig) 1024 else 256;
 }
 
-/// attn_cuda.split: CTAs a chunk with `r1` (ATTN_SPLIT 4 up to ATTN_SPLIT_ROWS = 2 rows, 1 above)
-pub fn attnSplit(n: i64) i64 {
-    return if (n <= 2) 4 else 1;
+var attn_split_rows_cached: ?i64 = null;
+var attn_split_swa_rows_cached: ?i64 = null;
+var draft_attn_split_rows_cached: ?i64 = null;
+var attn_split_p2_cached: ?bool = null;
+
+fn readSplitP2() bool {
+    if (attn_split_p2_cached) |v| return v;
+    const v = @import("sys").environment.read(bool, "TF_DSV41_ATTN_SPLIT_P2", true) catch true;
+    attn_split_p2_cached = v;
+    return v;
 }
 
-/// The indexer: query projection and rope, scores over the keys, top-k (and a candidate source's blocks).
-pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
+fn readSplitRows(cache: *?i64, comptime name: [:0]const u8, default: i64) i64 {
+    if (cache.*) |v| return v;
+    const v: i64 = @intCast((@import("sys").environment.read(?u32, name, null) catch null) orelse @as(u32, @intCast(default)));
+    cache.* = v;
+    return v;
+}
+
+/// attn_cuda.split: CTAs a chunk with `r1` (ATTN_SPLIT 4 up to TF_DSV41_ATTN_SPLIT_ROWS = 2 rows, 1 above)
+pub fn attnSplit(n: i64) i64 {
+    return if (n <= readSplitRows(&attn_split_rows_cached, "TF_DSV41_ATTN_SPLIT_ROWS", 2)) 4 else 1;
+}
+
+pub fn attnSplitFor(n: i64, swa_only: bool) i64 {
+    if (!swa_only and n == 2 and readSplitP2()) return 2;
+    const lim = if (swa_only)
+        readSplitRows(&attn_split_swa_rows_cached, "TF_DSV41_ATTN_SPLIT_SWA_ROWS", 2)
+    else
+        readSplitRows(&attn_split_rows_cached, "TF_DSV41_ATTN_SPLIT_ROWS", 2);
+    return if (n <= lim) 4 else 1;
+}
+
+pub fn draftAttnSplit(n: i64) i64 {
+    return if (n <= readSplitRows(&draft_attn_split_rows_cached, "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", 2)) 4 else 1;
+}
+
+/// The indexer's query: projection and rope into "L.qi".
+pub fn indexQuery(e: *Emitter, L: u32, qn: Arg, qnorm: ?Norm) !void {
     const n = e.n;
     const IH: i64 = e.cfg.index_heads;
     const ID: i64 = e.cfg.index_dim;
@@ -56,11 +89,19 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
         try e.plain(.{ .w = wq, .x = x, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) });
     } else try e.fusedNorm("qi", &.{.{ .w = wq, .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
     try e.rope(qi, IH, ID, ID - 64);
+}
+
+/// The indexer behind `indexQuery`: scores over the keys, top-k (and a candidate source's blocks).
+pub fn index(e: *Emitter, L: u32, iw: Arg) !void {
+    const n = e.n;
+    const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, @as(i64, e.cfg.index_heads) * e.cfg.index_dim });
     const reindex = e.cfg.mode(L) == .reindex;
     const src = if (reindex) e.cfg.kvSource(L).? else L;
     const ratio: i64 = e.cfg.compressRatio(src);
     const cbs: i64 = e.cfg.candidate_block_size;
-    const nk: i64 = if (reindex) @as(i64, e.cfg.candidate_blocks) * cbs else @divFloor(e.end(), ratio);
+    const full_nk: i64 = @as(i64, e.cfg.candidate_blocks) * cbs;
+    const vis_nk: i64 = @divFloor(e.end(), ratio);
+    const nk: i64 = if (reindex) @min(full_nk, std.mem.alignForward(i64, @max(vis_nk, 1), 64)) else vis_nk;
     const cand = try e.buf("w.cand", .{}, .i32, &.{ n, e.cfg.candidate_blocks });
     // the materialised scores + sort keys within the index budget, else row blocks through `_keys`
     if (reindex) {
@@ -68,7 +109,10 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
     } else {
         const nvis = @max(nk, 1);
         if (!e.o.rows and n > 16 and nvis >= ft.stream_min and !e.cfg.isCandidateSource(L) and @popCount(e.cfg.index_topk) == 1) return error.Unsupported;
-        if (n * nvis * 12 > e.o.index_budget) return e.blocked(L, qi, iw, src, ratio, nvis);
+        if (e.o.index_bound) {
+            const step = boundRows(e.o, nvis);
+            if (n > step) return e.boundBlocks(L, qi, iw, src, ratio, nvis, step);
+        } else if (n * nvis * 12 > e.o.index_budget) return e.blocked(L, qi, iw, src, ratio, nvis);
     }
     const sc = try e.buf("L.scores", .{}, .f32, &.{ n, nk });
     try e.scoreRows(qi, iw, src, ratio, 0, n, try e.pos(), nk, sc, if (reindex) cand else null);
@@ -107,6 +151,44 @@ pub fn scoreRows(e: *Emitter, qi: Arg, iw: Arg, src: u32, ratio: i64, a: i64, ro
         .{ .name = "ROWS", .arg = .{ .b = false } },
         .{ .name = "CBS", .arg = .{ .i = if (cand != null) cbs else 0 } },
     });
+}
+
+/// Rows whose `nvis` scores one launch holds with `index_bound` (topk_b.cu reads the scores: no sort keys beside them).
+/// "L.scores" stays within `blocked`'s: at least 16 rows of `limit` keys, more where the index budget holds more.
+/// At a 1M limit 24 rows split past 699,050 keys (20 + 4, at its end 16 + 8). Steps are multiples of 4, so a block's
+/// counts and positions start 16-aligned (the compiled Triton variants).
+pub fn boundRows(o: block.Options, nvis: i64) i64 {
+    const at_limit = @max(16, @divFloor(@divFloor(o.index_budget, 12), @max(o.limit, 1)) & ~@as(i64, 3));
+    return @max(16, @divFloor(at_limit * o.limit, @max(nvis, 1)) & ~@as(i64, 3));
+}
+
+/// `blocked` with `index_bound`: per block of `step` rows `_scores_b`, then topk_b.cu's selection, counts and blocks.
+pub fn boundBlocks(e: *Emitter, L: u32, qi: Arg, iw: Arg, src: u32, ratio: i64, nvis: i64, step: i64) !void {
+    const n = e.n;
+    const k: i64 = e.cfg.index_topk;
+    const cb: i64 = e.cfg.candidate_blocks;
+    const sel = try e.selection(L);
+    const cand = try e.buf("w.cand", .{}, .i32, &.{ n, cb });
+    var a: i64 = 0;
+    var j: usize = 0;
+    while (a < n) : ({
+        a += step;
+        j += 1;
+    }) {
+        const rows = @min(step, n - a);
+        const p = try e.blockPos(j, a, rows);
+        const nk = if (e.o.rows) nvis else @max(@divFloor(e.start + a + rows, ratio), 1);
+        const sc = try e.buf("L.scores", .{}, .f32, &.{ rows, nk });
+        try e.scoreRows(qi, iw, src, ratio, a, rows, p, nk, sc, null);
+        try e.topkRows(L, sc, try e.view(cand.t.role, .i32, &.{ rows, cb }, &.{ cb, 1 }, cand.t.offset + a * cb * 4), nk, ratio, true, .{
+            .n = rows,
+            .pos = p,
+            .sel = .{
+                try e.view(sel[0].t.role, .i32, &.{ rows, k }, &.{ k, 1 }, sel[0].t.offset + a * k * 4),
+                try e.view(sel[1].t.role, .i32, &.{rows}, &.{1}, sel[1].t.offset + a * 4),
+            },
+        });
+    }
 }
 
 /// Row-blocked selection past the index budget: per block `_scores`, `_keys`, top positions; then counts.
@@ -168,21 +250,31 @@ pub fn topk(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64) !v
 
 /// `topk`; `bound` (TF_DSV41_INDEX_BOUND): dense select and candidate blocks as the row-bounded twins, same bytes.
 pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, bound: bool) !void {
-    const n = e.n;
+    return e.topkRows(L, scores, cand, nk, ratio, bound, .{ .n = e.n, .pos = try e.pos(), .sel = try e.selection(L) });
+}
+
+/// The rows a selection covers: how many, their positions, and their rows of the selection and its counts.
+pub const TopkRows = struct { n: i64, pos: Arg, sel: [2]Arg };
+
+/// `topkOf` for the window's rows `w` (all of them, or a block of `boundBlocks`): `scores` and `cand` are those rows'.
+pub fn topkRows(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, bound: bool, w: TopkRows) !void {
+    const n = w.n;
     const dtopk = if (bound) "_dtopk_b" else "_dtopk";
     const topk_ext = if (bound and e.cfg.mode(L) != .reindex) "tf_dsv41_topk_b_v1.topk" else "tf_dsv41_attn_cuda_v1.topk";
     const reindex = e.cfg.mode(L) == .reindex;
     const cbs: i64 = e.cfg.candidate_block_size;
-    const sel = try e.selection(L);
+    const sel = w.sel;
     const k: i64 = e.cfg.index_topk;
     const pl = topkPlan(nk, null);
-    if (pl[1] > topk_max_ept) {
-        // past attn_cuda's plan limit (8 x 512 x 31 entries): Triton _dtopk with counts, then candidate blocks
+    // topk_b.cu selects from any number of keys (topk_wide_kernel); its candidate blocks still have to fit (1,474,560 keys)
+    const wide = bound and !reindex and (!e.cfg.isCandidateSource(L) or topkPlan(std.math.divCeil(i64, nk, cbs) catch unreachable, null)[1] <= topk_max_ept);
+    if (pl[1] > topk_max_ept and !wide) {
+        // past attn_cuda's plan limit (8 x 512 x 45 entries): Triton _dtopk with counts, then candidate blocks
         if (reindex) return error.Unsupported;
         try e.triton(dtopk, .{ n, 1, 1 }, &.{
             .{ .name = "S", .arg = scores },             .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
             .{ .name = "P", .arg = scores },             .{ .name = "p_stride", .arg = .{ .i = 0 } },
-            .{ .name = "POS", .arg = try e.pos() },      .{ .name = "NK", .arg = .{ .i = nk } },
+            .{ .name = "POS", .arg = w.pos },            .{ .name = "NK", .arg = .{ .i = nk } },
             .{ .name = "OUT", .arg = sel[0] },           .{ .name = "o_stride", .arg = .{ .i = k } },
             .{ .name = "CNT", .arg = sel[1] },           .{ .name = "RATIO", .arg = .{ .i = ratio } },
             .{ .name = "K", .arg = .{ .i = k } },        .{ .name = "MODE", .arg = .{ .i = 0 } },
@@ -195,12 +287,12 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, 
         const nb = std.math.divCeil(i64, nk, cbs) catch unreachable;
         const bp = topkPlan(nb, null);
         if (bp[1] > topk_max_ept) {
-            // past 8 x 512 x 31 blocks too (positions past ~1,015,808): dtopk.blocks (_dtopk mode 2, no counts)
+            // past 8 x 512 x 45 blocks too (positions past ~1,474,560): dtopk.blocks (_dtopk mode 2, no counts)
             const cb: i64 = e.cfg.candidate_blocks;
             return e.triton(dtopk, .{ n, 1, 1 }, &.{
                 .{ .name = "S", .arg = scores },              .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
                 .{ .name = "P", .arg = scores },              .{ .name = "p_stride", .arg = .{ .i = 0 } },
-                .{ .name = "POS", .arg = try e.pos() },       .{ .name = "NK", .arg = .{ .i = nb } },
+                .{ .name = "POS", .arg = w.pos },             .{ .name = "NK", .arg = .{ .i = nb } },
                 .{ .name = "OUT", .arg = cand },              .{ .name = "o_stride", .arg = .{ .i = cand.t.stride[0] } },
                 .{ .name = "CNT", .arg = cand },              .{ .name = "RATIO", .arg = .{ .i = ratio } },
                 .{ .name = "K", .arg = .{ .i = cb } },        .{ .name = "MODE", .arg = .{ .i = 2 } },
@@ -214,7 +306,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, 
         var one: std.ArrayList(Arg) = .empty;
         try one.appendSlice(e.a, &job);
         try one.appendSlice(e.a, &job);
-        try one.appendSlice(e.a, &.{ .{ .i = 1 }, try e.pos(), .{ .i = ratio }, .{ .i = cbs }, .{ .i = n }, .{ .i = bp[0] } });
+        try one.appendSlice(e.a, &.{ .{ .i = 1 }, w.pos, .{ .i = ratio }, .{ .i = cbs }, .{ .i = n }, .{ .i = bp[0] } });
         return e.ext(topk_ext, one.items);
     }
     var jobs: [2][8]Arg = undefined;
@@ -228,6 +320,6 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, 
     var args: std.ArrayList(Arg) = .empty;
     try args.appendSlice(e.a, &jobs[0]);
     try args.appendSlice(e.a, &jobs[1]);
-    try args.appendSlice(e.a, &.{ .{ .i = if (blocks) 2 else 1 }, try e.pos(), .{ .i = ratio }, .{ .i = if (blocks or reindex) cbs else 1 }, .{ .i = n }, .{ .i = pl[0] } });
+    try args.appendSlice(e.a, &.{ .{ .i = if (blocks) 2 else 1 }, w.pos, .{ .i = ratio }, .{ .i = if (blocks or reindex) cbs else 1 }, .{ .i = n }, .{ .i = pl[0] } });
     try e.ext(topk_ext, args.items);
 }
