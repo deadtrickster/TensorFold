@@ -348,11 +348,26 @@ pub const Batch = struct {
             }
             if (mk) |m| try m.roundEnd(r.stream, if (captured) .capture else if (eager) .eager else .replay);
             if (at != null) b.stats.split += 1;
+            try tapRead(r, n);
             return f.gatedEnd();
         }
         try r.timedWindow(cs);
         if (mk) |m| try m.roundEnd(r.stream, .eager);
+        try tapRead(r, n);
         try f.gatedEnd();
+    }
+
+    /// TF_DSV41_EXPERT_TAP: the window's per-layer distinct experts (a sync: debug only), logged every 512 windows.
+    fn tapRead(r: *run.Runner, rows: usize) !void {
+        if (!@import("block_moe.zig").expertTap()) return;
+        const et = @import("expert_tap.zig");
+        const addr = r.addressOf("s.ex.tap") orelse return;
+        var counts: [et.layers]i32 = undefined;
+        try r.stream.synchronize();
+        try r.d.check(r.d.api.cuMemcpyDtoH_v2(&counts, addr, @sizeOf(@TypeOf(counts))), "cuMemcpyDtoH");
+        et.tap.add(rows, &counts);
+        try r.d.check(r.d.api.cuMemsetD32Async(addr, 0, et.layers, r.stream.handle), "cuMemsetD32Async");
+        if (et.tap.total % 512 == 0) et.tap.log();
     }
 
     const body = batch_graph.body;

@@ -3,6 +3,7 @@ const dk = @import("dsv41_kernels");
 test {
     _ = @import("non_bos_guard_cuda_test.zig");
     _ = @import("router_bias32.zig");
+    _ = @import("expert_tap.zig");
     _ = @import("bias_count_open.zig");
     _ = @import("pfplain_load.zig");
     std.testing.refAllDecls(@import("pfplain_load.zig"));

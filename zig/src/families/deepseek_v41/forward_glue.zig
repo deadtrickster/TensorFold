@@ -71,6 +71,13 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
     const s = r.stream.handle;
     const k = r.kernels.others(r.stream);
     if (try selectionGlue(k, r, c, step)) return;
+    if (std.mem.eql(u8, step, "expert_tap")) {
+        // TF_DSV41_EXPERT_TAP: the layer's distinct-expert count into the tap's slot L
+        const L: u64 = @intCast(c.args[2].arg.i);
+        if (L >= 64) return error.BadGlue;
+        const tap = try r.tensorAddr(c.args[1].arg.t);
+        return r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(tap + 4 * L, try r.tensorAddr(c.args[0].arg.t), 4, s), "cuMemcpyDtoDAsync");
+    }
     if (std.mem.eql(u8, step, "engram_wkv_gather")) {
         const part = c.args[0].arg.t;
         const recv = c.args[1].arg.t;
