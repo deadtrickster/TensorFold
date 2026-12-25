@@ -58,6 +58,10 @@ pub const Functions = struct {
     /// 0112 (TF_DSV41_PF_ROUTER_TC): select top-K from cuBLASLt fp32 logits; null in older fatbins
     router_select_logits: ?cuda.Function = null,
     pf_router_tc: bool = false,
+    /// TF_DSV41_PF_ROUTER_EXACT: tensor-core prompt logits, then the picks the reference chain makes (router_gemv.cu)
+    router_wnorm: ?cuda.Function = null,
+    router_exact: ?cuda.Function = null,
+    router_wn: ?cuda.DeviceBuffer = null,
     /// TF_DSV41_ROUTER_WIDE: router_wide.cuh in place of gemv_kernel<16, 8, 2>, the same bytes; null: off (kernels.zig)
     router_wide: ?cuda.Function = null,
     /// TF_DSV41_ROUTER_ROUND: router_round.cuh in place of narrow_kernel for a round of 9 to 16 rows, the same bytes; null: off
@@ -169,6 +173,9 @@ pub const Functions = struct {
         }
         f.router_select_logits = m_rg.function("tf_dsv41_router_select_logits") catch null;
         f.pf_router_tc = false;
+        f.router_wnorm = m_rg.function("tf_dsv41_router_wnorm") catch null;
+        f.router_exact = m_rg.function("tf_dsv41_router_exact_select") catch null;
+        f.router_wn = null;
         f.router_wide = null;
         f.router_round = null;
         f.pfd_join = null;
@@ -719,6 +726,21 @@ pub const Ops = struct {
         if (a.R == 0) return;
         const E: usize = @intCast(a.E);
         const R: usize = @intCast(a.R);
+        if (o.f.router_wn != null and a.select != 0 and R >= 64 and a.group == 0 and a.xs >= rg.D) if (o.plain_blas) |pb| {
+            // the logits on the tensor cores, |w_e| for the bound, then the reference chain for every expert it cannot rule out
+            try pb.runF32(o.s, a.x, a.w, a.lg, R, E, rg.D, @intCast(a.xs), E);
+            const wn = o.f.router_wn.?.ptr;
+            var nargs: cuda.Args = .{};
+            nargs.add(a.w);
+            nargs.add(wn);
+            nargs.add(@as(c_int, @intCast(E)));
+            try o.go(o.f.router_wnorm.?, .{ (E + 7) / 8, 1, 1 }, 256, 0, null, &nargs);
+            var sargs: cuda.Args = .{};
+            sargs.add(a);
+            sargs.add(wn);
+            sargs.add(@as(u64, 0));
+            return o.go(o.f.router_exact.?, .{ (R + 7) / 8, 1, 1 }, 256, 0, null, &sargs);
+        };
         if (o.f.pf_router_tc and R >= 64 and a.group == 0 and a.xs >= rg.D) {
             if (o.plain_blas) |pb| {
                 if (a.select == 0 or o.f.router_select_logits != null) {

@@ -593,6 +593,135 @@ tf_dsv41_router_select_logits(const dsv41_rg::Args a) {
     }
 }
 
+// TF_DSV41_PF_ROUTER_EXACT: the prompt router's picks from tensor-core logits, made the exact path's. Any fp32 sum
+// of the same 5120 exact bf16 products is within 2 gamma sum|p| of the reference chain, and sum|p| <= |x| |w_e|; only
+// experts that bound cannot rule out are summed again in the reference order (gemv_kernel's chain and butterfly).
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_router_wnorm(const uint16_t* __restrict__ w, float* __restrict__ wn, int E) {
+    const int e = (int)blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (e >= E) return;
+    float s = 0.0f;
+    for (int v = lane; v < dsv41_rg::D / 8; v += 32) {
+        float f[8];
+        dsv41_rg::widen8(__ldg(reinterpret_cast<const uint4*>(w + (size_t)e * dsv41_rg::D) + v), f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s = __fmaf_ru(f[i], f[i], s);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s = __fadd_ru(s, __shfl_xor_sync(0xffffffffu, s, o));
+    if (lane == 0) wn[e] = __fsqrt_ru(s);
+}
+
+namespace dsv41_rg {
+// the reference logit of row x and expert row w: gemv_kernel's per-lane chain over k = (32 j + lane) 8 + i, then the
+// xor butterfly; every lane ends with the same value
+__device__ __forceinline__ float ref_logit(const uint16_t* x, const uint16_t* w, int lane) {
+    float acc = 0.0f;
+#pragma unroll 4
+    for (int j = 0; j < NV; ++j) {
+        float xf[8], wf[8];
+        widen8(__ldg(reinterpret_cast<const uint4*>(x + (size_t)(j * 32 + lane) * 8)), xf);
+        widen8(__ldg(reinterpret_cast<const uint4*>(w + (size_t)(j * 32 + lane) * 8)), wf);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc = __fmaf_rn(xf[i], wf[i], acc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
+    return acc;
+}
+}  // namespace dsv41_rg
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_router_exact_select(const dsv41_rg::Args a, const float* __restrict__ wn, int* __restrict__ recomputed) {
+    using namespace dsv41_rg;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = (int)blockIdx.x * 8 + warp;
+    if (r >= a.R) return;
+    const uint16_t* xr = a.x + (size_t)r * a.xs;
+    float* lg = a.lg + (size_t)r * a.E;
+    const float* bias = bias_of(a, r);
+    // |x|, rounded up
+    float xs2 = 0.0f;
+    for (int v = lane; v < D / 8; v += 32) {
+        float f[8];
+        widen8(__ldg(reinterpret_cast<const uint4*>(xr) + v), f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) xs2 = __fmaf_ru(f[i], f[i], xs2);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) xs2 = __fadd_ru(xs2, __shfl_xor_sync(0xffffffffu, xs2, o));
+    const float xn = __fsqrt_ru(xs2);
+    // 2 gamma_D (D u / (1 - D u), u = 2^-24); the score's slope is below 0.32
+    const float g2 = 2.0f * 3.06e-4f * 2.5f, slope = 0.33f;   // x2.5: tensor-core sums truncate (2u a step)
+    float ch[EPL], dl[EPL];
+    float dmax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < EPL; ++i) {
+        const int e = lane + 32 * i;
+        if (e < a.E) {
+            const float lv = __ldcg(lg + e);
+            const float sv = __fsqrt_rn(softplus(lv));
+            ch[i] = __fadd_rn(sv, __ldg(bias + e));
+            const float d = g2 * xn * __ldg(wn + e);                       // logit bound
+            dl[i] = slope * d + 1e-6f * fabsf(ch[i]) + 1e-7f;               // score bound
+            dmax = fmaxf(dmax, dl[i]);
+        } else {
+            ch[i] = -INFINITY;
+            dl[i] = 0.0f;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dmax = fmaxf(dmax, __shfl_xor_sync(0xffffffffu, dmax, o));
+    // the K-th largest approximate score
+    float work[EPL];
+#pragma unroll
+    for (int i = 0; i < EPL; ++i) work[i] = ch[i];
+    float kth = -INFINITY;
+    for (int t = 0; t < a.K; ++t) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < EPL; ++i)
+            if (work[i] > bv) { bv = work[i]; bi = lane + 32 * i; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+#pragma unroll
+        for (int i = 0; i < EPL; ++i)
+            if (lane + 32 * i == bi) work[i] = -INFINITY;
+        kth = bv;
+    }
+    const float cut = kth - 2.0f * dmax;
+    // every expert the bound cannot rule out: its reference logit over the approximate one
+    int n = 0;
+#pragma unroll 1
+    for (int i = 0; i < EPL; ++i) {
+        unsigned m = __ballot_sync(0xffffffffu, lane + 32 * i < a.E && ch[i] >= cut);
+        while (m) {
+            const int l = __ffs(m) - 1;
+            m &= m - 1;
+            const int e = l + 32 * i;
+            const float v = ref_logit(xr, a.w + (size_t)e * D, lane);
+            if (lane == 0) lg[e] = v;
+            ++n;
+        }
+    }
+    __syncwarp();
+    __threadfence_block();
+    if (recomputed != nullptr && lane == 0) atomicAdd(recomputed, n);
+    int psh[KMAX + 1];
+    int* pk = a.pick + (size_t)r * a.slots;
+    float* wt = a.wts + (size_t)r * a.slots;
+    select_row(lg, bias, a.E, a.K, a.slots, a.scale, a.eps, a.kit, pk, wt, psh, lane, a.prune);
+    if (a.prune.on && lane == 0) {
+        const int prot = (a.anchor_stride > 0 && (r % a.anchor_stride == 0)) ? 1 : 0;
+        prune_pass(a.prune, a.K, a.kit, prot, pk, wt, psh);
+    }
+}
+
 #include "engram_fp8.cuh"
 #include "engram_x8.cuh"
 #include "ix_wp.cuh"
