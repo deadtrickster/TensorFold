@@ -12,6 +12,11 @@ pub const max_ranks = 64;
 /// The CPU a plan thread pinned itself to (TF_TP_PLAN_PIN), -1 until one did; an engine's CPU isolation keeps off it.
 pub var pinned_cpu: std.atomic.Value(i32) = .init(-1);
 
+/// The allowed CPUs before the plan thread pinned itself: threads that inherited its single CPU get these back.
+var before_pin: ?linux.cpu_set_t = null;
+/// Plans between two sweeps of inherited pins (threads spawned after the pin, e.g. HTTP connections).
+const sweep_every: u64 = 1 << 13;
+
 pub const Error = error{ PeerClosed, TooLarge, NotRankZero, NotFollower };
 
 /// A batch frame's first word (a plan's op is >= 0): [batch, n, len 1, plan 1, ..., len n, plan n].
@@ -42,6 +47,8 @@ pub const PlanLink = struct {
     pin: ?config.PlanPin = null,
     avoid: ?u32 = null,
     pinned: bool = false,
+    /// TF_TP_PLAN_PIN_ALONE (default on): threads that inherit the pin are moved off the plan thread's CPU (sweepInherited)
+    alone: bool = true,
     /// the follower has said which CPU its plans arrive on: whether that CPU may sleep decides up to 0.7 ms a plan (plan_draw.zig)
     told: bool = false,
     /// rank 0: plans held for the next send (`hold`), each as [len, plan...]; `held_n` of them
@@ -111,6 +118,7 @@ pub const PlanLink = struct {
 
     fn sendFrame(p: *PlanLink, ints: []const i64) Error!void {
         p.pinOnce();
+        if (p.sent % sweep_every == sweep_every - 1) _ = sweepInherited();
         const bytes = std.mem.sliceAsBytes(ints);
         const len: u32 = @intCast(bytes.len);
         for (p.fds[1..p.world]) |fd| {
@@ -198,6 +206,7 @@ pub const PlanLink = struct {
     fn header(p: *PlanLink) Error!usize {
         if (p.rank == 0) return error.NotFollower;
         p.pinOnce();
+        if (p.received % sweep_every == sweep_every - 1) _ = sweepInherited();
         if (p.spin_ns > 0) p.spin();
         var len: u32 = undefined;
         sock.recvExact(p.fds[0], std.mem.asBytes(&len), null) catch return error.PeerClosed;
@@ -252,10 +261,13 @@ pub const PlanLink = struct {
                 return;
             },
         };
+        var was: linux.cpu_set_t = undefined;
+        const had = linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &was)) == .SUCCESS;
         pinTo(cpu) catch |e| {
             log.warn("[tensorfold] tp: TF_TP_PLAN_PIN: CPU {d} refused ({t}); the plan thread stays unpinned", .{ cpu, e });
             return;
         };
+        if (had and p.alone) before_pin = was;
         pinned_cpu.store(@intCast(cpu), .release);
         log.info("[tensorfold] tp: plan link rank {d} pinned to CPU {d}", .{ p.rank, cpu });
     }
@@ -267,6 +279,46 @@ pub const PlanLink = struct {
         };
     }
 };
+
+/// Every other thread of this process allowed on the pinned CPU alone (it inherited the pin) gets the CPUs it had
+/// before the pin, less that one. The calling thread is left as it is. Returns how many threads were moved.
+pub fn sweepInherited() usize {
+    if (comptime builtin.os.tag != .linux) return 0;
+    const cpu = pinned_cpu.load(.acquire);
+    const was = before_pin orelse return 0;
+    if (cpu < 0) return 0;
+    const c: usize = @intCast(cpu);
+    var only: linux.cpu_set_t = @splat(0);
+    only[c / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(c % @bitSizeOf(usize));
+    var rest = was;
+    rest[c / @bitSizeOf(usize)] &= ~(@as(usize, 1) << @intCast(c % @bitSizeOf(usize)));
+    if (std.mem.allEqual(usize, &rest, 0)) return 0;
+    const self: i32 = linux.gettid();
+    const rc = linux.open("/proc/self/task", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return 0;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [4096]u8 align(8) = undefined;
+    var moved: usize = 0;
+    while (true) {
+        const n = linux.getdents64(fd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var at: usize = 0;
+        while (at < n) {
+            const d: *align(1) const linux.dirent64 = @ptrCast(&buf[at]);
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[at + @offsetOf(linux.dirent64, "name")])), 0);
+            at += d.reclen;
+            const tid = std.fmt.parseInt(i32, name, 10) catch continue;
+            if (tid == self) continue;
+            var now: linux.cpu_set_t = undefined;
+            if (linux.errno(linux.sched_getaffinity(tid, @sizeOf(linux.cpu_set_t), &now)) != .SUCCESS) continue;
+            if (!std.mem.eql(usize, &now, &only)) continue;
+            linux.sched_setaffinity(tid, &rest) catch continue;
+            moved += 1;
+        }
+    }
+    return moved;
+}
 
 /// The calling thread onto `cpu` alone.
 pub fn pinTo(cpu: u32) !void {
@@ -510,4 +562,64 @@ test "held plans leave with the next plan, in order, as one frame; a large plan 
     try std.testing.expectEqual(@as(u64, 3), follow.batches);
     try std.testing.expectError(error.NotRankZero, follow.hold(&.{1}));
     lead.close();
+}
+
+test "a thread spawned after the plan thread's pin leaves its CPU at the next sweep; TF_TP_PLAN_PIN_ALONE=0 keeps it there" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var all: linux.cpu_set_t = undefined;
+    _ = linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &all);
+    var count: usize = 0;
+    for (all) |w| count += @popCount(w);
+    if (count < 2) return error.SkipZigTest;
+    const Pinned = struct {
+        const Child = struct {
+            tid: std.atomic.Value(i32) = .init(0),
+            stop: std.atomic.Value(bool) = .init(false),
+            fn run(c: *Child) void {
+                c.tid.store(linux.gettid(), .release);
+                while (!c.stop.load(.acquire)) std.Thread.yield() catch {};
+            }
+        };
+        /// Pins like a plan thread, spawns a child, sweeps; the child's CPUs after the sweep.
+        fn run(alone_: bool, cpu: u32, out: *linux.cpu_set_t, moved: *usize) void {
+            var p = PlanLink.init(0, 2, @splat(-1));
+            p.pin = .{ .cpu = cpu };
+            p.alone = alone_;
+            p.pinOnce();
+            var c: Child = .{};
+            const t = std.Thread.spawn(.{}, Child.run, .{&c}) catch return;
+            while (c.tid.load(.acquire) == 0) std.Thread.yield() catch {};
+            moved.* = sweepInherited();
+            _ = linux.sched_getaffinity(c.tid.load(.acquire), @sizeOf(linux.cpu_set_t), out);
+            c.stop.store(true, .release);
+            t.join();
+        }
+    };
+    var first: u32 = 0;
+    for (all, 0..) |w, i| if (w != 0) {
+        first = @intCast(i * @bitSizeOf(usize) + @ctz(w));
+        break;
+    };
+    defer {
+        before_pin = null;
+        pinned_cpu.store(-1, .release);
+    }
+    var child: linux.cpu_set_t = undefined;
+    var moved: usize = 0;
+    var t = try std.Thread.spawn(.{}, Pinned.run, .{ true, first, &child, &moved });
+    t.join();
+    try std.testing.expect(moved >= 1);
+    try std.testing.expect((child[first / @bitSizeOf(usize)] >> @intCast(first % @bitSizeOf(usize))) & 1 == 0);
+    var n: usize = 0;
+    for (child) |w| n += @popCount(w);
+    try std.testing.expectEqual(count - 1, n);
+
+    before_pin = null;
+    pinned_cpu.store(-1, .release);
+    t = try std.Thread.spawn(.{}, Pinned.run, .{ false, first, &child, &moved });
+    t.join();
+    try std.testing.expectEqual(@as(usize, 0), moved);
+    n = 0;
+    for (child) |w| n += @popCount(w);
+    try std.testing.expectEqual(@as(usize, 1), n);
 }
