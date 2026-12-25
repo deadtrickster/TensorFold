@@ -1,0 +1,4 @@
+GPU check of TF_DSV41_PF_ROUTER_EXACT: picks and weights bit-equal to the reference router kernel.
+mk.py L R gauss|heavy|ties writes a layer's gate (bf16), bias and R rows; then
+nvcc -O3 -std=c++17 -arch=sm_121 -I zig/kernels/cuda -DDSV41_RG_NO_TORCH -o rg_test rg_test.cu -lcublas
+./rg_test w.bin bias.bin x.bin R   (exit 0: every pick and weight equal)

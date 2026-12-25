@@ -30,6 +30,8 @@ pub fn operators(f: dk.ops.Functions) void {
     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
     for (f.narrow_extra, 0..) |fun, i| note(fun, o.rg.narrow_extra[i][1] * 32, 0, 1);
     if (f.router_select_logits) |fun| note(fun, 256, 0, 1);
+    if (f.router_wnorm) |fun| note(fun, 256, 0, 1);
+    if (f.router_exact) |fun| note(fun, 256, 0, 1);
     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
     };

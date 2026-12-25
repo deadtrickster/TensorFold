@@ -207,6 +207,18 @@ pub const Kernels = struct {
                 std.log.scoped(.dsv41).warn("router tc: TF_DSV41_PF_ROUTER_TC=1 requested but cuBLASLt or tf_dsv41_router_select_logits unavailable; staying on router_gemv", .{});
             }
         }
+        if (try @import("sys").environment.read(bool, "TF_DSV41_PF_ROUTER_EXACT", false)) {
+            if (k.ops.pf_router_tc) {
+                std.log.scoped(.dsv41).err("TF_DSV41_PF_ROUTER_EXACT=1 does not go with TF_DSV41_PF_ROUTER_TC=1: both take a prompt's router", .{});
+                return error.BadKnob;
+            }
+            if (k.plain_blas != null and k.ops.router_wnorm != null and k.ops.router_exact != null) {
+                k.ops.router_wn = try cuda.DeviceBuffer.alloc(d, 4 * 1024);
+                std.log.scoped(.dsv41).info("router exact: prompt logits on the tensor cores, picks the reference chain's (TF_DSV41_PF_ROUTER_EXACT=1)", .{});
+            } else {
+                std.log.scoped(.dsv41).warn("router exact: TF_DSV41_PF_ROUTER_EXACT=1 requested but cuBLASLt or its kernels are unavailable; staying on router_gemv", .{});
+            }
+        }
         if (try @import("sys").environment.read(bool, "TF_DSV41_ROUTER_WIDE", false)) {
             if (k.ops.pf_router_tc) {
                 std.log.scoped(.dsv41).err("TF_DSV41_ROUTER_WIDE=1 does not go with TF_DSV41_PF_ROUTER_TC=1: both take a prompt's router", .{});
@@ -300,6 +312,7 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(k: *Kernels) void {
+        if (k.ops.router_wn) |*b| b.free();
         if (k.plain_blas) |pb| pb.deinit();
         if (k.pfd_fp8_scratch) |sc| sc.deinit();
         if (k.x3gm_fp8_mod) |*xm| xm.unload();

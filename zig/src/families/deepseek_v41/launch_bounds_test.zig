@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
             checked += 1;
         }
     }
-    try t.expectEqual(@as(usize, 97), checked); // 80, the five kernels of TF_DSV41_DS_HEAD2, the four of TF_DSV41_PF_DENSE_JOIN, the four at 4 bits, four of the router's
+    try t.expectEqual(@as(usize, 99), checked); // 80, the five kernels of TF_DSV41_DS_HEAD2, the four of TF_DSV41_PF_DENSE_JOIN, the four at 4 bits, six of the router's
 }
 
 test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {

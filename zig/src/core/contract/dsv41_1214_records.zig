@@ -78,6 +78,8 @@ const entries = [_]Entry{
     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi5ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 10368, 256),
     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi6ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 12416, 256),
     entry("dsv41_router_gemv", "tf_dsv41_router_select_logits", 256, 0, 1, false, 76, 0, 256),
+    entry("dsv41_router_gemv", "tf_dsv41_router_wnorm", 256, 0, 1, false, 15, 0, 256),
+    entry("dsv41_router_gemv", "tf_dsv41_router_exact_select", 256, 0, 1, false, 80, 0, 256),
     entry("dsv41_topk_b", "_ZN10dsv41_topk16topk_wide_kernelENS_4ArgsE", 512, 0, 8, false, 64, 3232, 512),
     entry("dsv41_sampling", "dsv41_sampling_max_fin", 32, 0, 1, false, 40, 0, 32),
     entry("dsv41_sampling", "dsv41_sampling_max_merge", 32, 0, 1, false, 48, 0, 32),
