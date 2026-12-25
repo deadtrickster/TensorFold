@@ -173,6 +173,22 @@ test "DSML parameter omitting string= parses finite JSON or string, whole and st
     }
 }
 
+test "DSML string=\"false\" value that is not JSON is a string, so both invokes parse and no markup is content" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
+    for (spellings) |*sp| {
+        const first = try t.invoke(a, sp, "lookup", &.{ .{ "q", true, "cd /tmp\necho hi" }, .{ "n", false, "256M" }, .{ "tags", false, "[1]" } });
+        const second = try t.invoke(a, sp, "write_file", &.{ .{ "path", true, "a.md" }, .{ "content", false, "plain text" } });
+        const seen = try agree(a, try std.mem.concat(a, u8, &.{ "Two at once.\n\n", try t.block(a, sp, &.{ first, second }) }), body);
+        try std.testing.expectEqual(@as(usize, 2), seen.calls);
+        try std.testing.expectEqualStrings("{\"q\":\"cd /tmp\\necho hi\",\"n\":\"256M\",\"tags\":[1]}{\"path\":\"a.md\",\"content\":\"plain text\"}", seen.args);
+        try std.testing.expect(std.mem.indexOf(u8, seen.content, "DSML") == null);
+        try std.testing.expectEqualStrings("tool_calls", seen.finish);
+    }
+}
+
 test "DSML malformed parameter in sibling invoke rejects whole block without duplicating streamed calls (#176)" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

@@ -222,7 +222,6 @@ pub fn lateBreaks(a: Allocator, sp: *const Spelling) ![]const []const u8 {
     for ([_][]const []const u8{
         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=\"yes\">a", sp.param_close, sp.invoke_close, sp.close },
         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=>a", sp.param_close, sp.invoke_close, sp.close },
-        &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "n\" string=\"false\">{oops", sp.param_close, sp.param_open, "q", q, "b", sp.param_close, sp.invoke_close, sp.close },
         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "<tool_call><function=lookup></function></tool_call>" }, // never closed
         &.{ first, sp.close }, // the block closed with its invoke open
         &.{ first, other_invoke.invoke_close, sp.close }, // another spelling's invoke closer
@@ -280,7 +279,6 @@ test "a DSML block that breaks after a header went out: the whole reply keeps it
     const head = try std.mem.concat(a, u8, &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=\"true\">a", sp.param_close, sp.param_open });
     const cases = [_]struct { []const u8, []const u8 }{
         .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"yes\">3", sp.param_close, sp.invoke_close, sp.close }), "{\"q\":\"a\"" },
-        .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"false\">{oops", sp.param_close, sp.invoke_close, sp.close }), "{\"q\":\"a\",\"n\":" },
         .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"true\">b", sp.param_close, sp.invoke_close, sp.invoke_open, "launch\">", sp.invoke_close, sp.close }), "{\"q\":\"a\",\"n\":\"b\"}" },
     };
     for (cases) |case| {

@@ -222,12 +222,14 @@ fn value(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Err
             if (d.param_depth == 0) {
                 try sendValue(s, text, lt, out);
                 if (d.typed) {
-                    const v = switch (try json.parseText(s.a, s.buffer.items)) {
-                        .ok => |v| v,
-                        .err => return .rejected,
-                    };
-                    if (!tool_params.finiteJson(s.buffer.items) or !tool_params.finiteDecoded(v)) return .invalid;
-                    try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
+                    // as ``tool_dsml.calls``: a ``string="false"`` value that is not JSON goes out as a string
+                    switch (try json.parseText(s.a, s.buffer.items)) {
+                        .ok => |v| {
+                            if (!tool_params.finiteJson(s.buffer.items) or !tool_params.finiteDecoded(v)) return .invalid;
+                            try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
+                        },
+                        .err => try send(s, out, try json.quote(s.a, s.buffer.items, .{ .ascii = false })),
+                    }
                 } else if (d.inferred) {
                     switch (try json.parseText(s.a, s.buffer.items)) {
                         .ok => |v| {

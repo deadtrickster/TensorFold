@@ -468,12 +468,13 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call 
             pos = pe + pair.close.len;
             switch (kind) {
                 .string => try arguments.put(a, block[ns..nq], .{ .string = value }),
+                // V4.1 marks plain strings ``string="false"`` too (``256M``): text that is not JSON is that string
                 .typed => switch (try json.parseText(a, value)) {
                     .ok => |v| {
                         if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return error.Invalid;
                         try arguments.put(a, block[ns..nq], v);
                     },
-                    .err => return error.Invalid,
+                    .err => try arguments.put(a, block[ns..nq], .{ .string = value }),
                 },
                 .inferred => switch (try json.parseText(a, value)) {
                     .ok => |v| {
