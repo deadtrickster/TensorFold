@@ -470,7 +470,8 @@ pub const Store = struct {
     /// Lets go of a RAM entry: dropped when covered, parked if the tier takes it, else dropped; returns a started park.
     pub fn evict(s: *Store, id: u32) !?*Job {
         const e = s.index.get(id);
-        if (e.extra.job != null) return null;
+        // already out of RAM (an earlier spill of the same plan parked or dropped it) or being written: nothing to let go
+        if (!e.ram or e.extra.job != null) return null;
         if (s.policy.skip_covered and (e.extra.covered_by or s.index.covered(id, .any))) {
             const pos = e.pos;
             const key = e.key;

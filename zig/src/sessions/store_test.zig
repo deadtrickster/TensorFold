@@ -705,3 +705,25 @@ test "a planned stop: idle chats listed newest first, parked, and a restart's sc
     const s = try r.pool.newSlot(64 * page);
     try testing.expectEqualStrings("disk", try turn(gpa, &r, s, 1, a));
 }
+
+test "a spill list naming an entry twice: the second evict finds it parked and lets it be (NotParkable took the pair down)" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(gpa, &tmp, "evict-twice");
+    defer gpa.free(root);
+    var r: Rank = undefined;
+    try r.init(gpa, root, 1, 0, .{});
+    defer r.deinit();
+    const slot = try r.pool.newSlot(64 * page);
+    const ids = try chatIds(gpa, 1, 5 * page);
+    defer gpa.free(ids);
+    _ = try turn(gpa, &r, slot, 1, ids);
+    const id = r.store.oldest;
+    try testing.expect(id != store_mod.none and r.store.entry(id).ram);
+    // two admissions of one round planned the same coldest entry: the first parks it (sync), the second must not fail
+    try testing.expectEqual(@as(?*@import("jobs.zig").Job, null), try r.store.evict(id));
+    try testing.expect(!r.store.entry(id).ram and r.store.entry(id).extra.file);
+    try testing.expectEqual(@as(?*@import("jobs.zig").Job, null), try r.store.evict(id));
+    try testing.expectEqual(@as(u64, 1), r.store.stats.parks);
+}

@@ -667,7 +667,10 @@ pub const Sessions = struct {
     }
 
     fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
-        for (spills) |id| _ = try s.store.evict(id);
+        // two admissions of one round may plan the same coldest entries: one that left already is skipped on every rank
+        for (spills) |id| if (s.store.index.has(id)) {
+            _ = try s.store.evict(id);
+        };
         if (spills.len > 0) try s.settleParks();
         s.stats.spills += spills.len;
         s.kx.slot.reserve(need);
