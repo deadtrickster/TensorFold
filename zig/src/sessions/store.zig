@@ -68,6 +68,8 @@ pub const Extra = struct {
 const Index = prefix.Index(Extra);
 
 pub const Hit = struct { id: u32, ram: bool, pos: u64 };
+/// A planned spill by identity: the index hands a removed entry's id to the next entry it places.
+pub const Planned = struct { id: u32, pos: u64, key: Digest };
 
 /// Why a `find` resumed no further (#3686); the names map onto the shared prompt-cache reasons.
 pub const Reason = miss.Reason;
@@ -591,6 +593,21 @@ pub const Store = struct {
             }
         }
         return avail >= need;
+    }
+
+    pub fn planned(s: *Store, id: u32) Planned {
+        const e = s.index.get(id);
+        return .{ .id = id, .pos = e.pos, .key = e.key };
+    }
+
+    /// The plan's spills still in RAM as planned, in order. Releases settle between a pass's plan and its admissions;
+    /// their saves trim RAM through the same coldest entries, parking, dropping or replacing them.
+    pub fn stillPlanned(s: *Store, plan: []const Planned, out: *std.ArrayList(u32)) !void {
+        out.clearRetainingCapacity();
+        for (plan) |p| if (s.index.holds(p.id, p.pos, p.key)) {
+            const e = s.index.get(p.id);
+            if (e.ram and e.extra.job == null) try out.append(s.gpa, p.id);
+        };
     }
 
     /// Rebuilds NVMe entries on restart (single rank); split tiers use reconcileSplit with rank agreement.

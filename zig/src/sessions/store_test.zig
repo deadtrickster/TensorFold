@@ -727,3 +727,45 @@ test "a spill list naming an entry twice: the second evict finds it parked and l
     try testing.expectEqual(@as(?*@import("jobs.zig").Job, null), try r.store.evict(id));
     try testing.expectEqual(@as(u64, 1), r.store.stats.parks);
 }
+
+test "spills planned before a pass's releases: one parked, one replaced under its id, one still there; only that one spills" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(gpa, &tmp, "spill-stale");
+    defer gpa.free(root);
+    var r: Rank = undefined;
+    try r.init(gpa, root, 1, 0, .{});
+    defer r.deinit();
+    const slot = try r.pool.newSlot(64 * page);
+    var chats: [4][]i32 = undefined;
+    for (&chats, 1..) |*c, i| c.* = try chatIds(gpa, @intCast(i), 20 * page);
+    defer for (chats) |c| gpa.free(c);
+    for (chats[0..3], 1..) |c, i| _ = try turn(gpa, &r, slot, @intCast(i), c);
+    const a = r.store.oldest;
+    const b = r.store.entry(a).extra.newer;
+    const c = r.store.entry(b).extra.newer;
+
+    // the pass plans to free more pages than are free: all three, coldest first
+    var spills: std.ArrayList(u32) = .empty;
+    defer spills.deinit(gpa);
+    try testing.expect(try r.store.planSpill(@intCast(r.pool.available() + 50), &.{}, &spills));
+    try testing.expectEqualSlices(u32, &.{ a, b, c }, spills.items);
+    var plan: [3]store_mod.Planned = undefined;
+    for (spills.items, &plan) |id, *p| p.* = r.store.planned(id);
+
+    // its releases settle first: a parked by a save's RAM trim, b dropped and its id handed to the next saved turn
+    try testing.expectEqual(@as(?*@import("jobs.zig").Job, null), try r.store.evict(a));
+    try testing.expect(!r.store.entry(a).ram);
+    try r.store.drop(b);
+    _ = try turn(gpa, &r, slot, 4, chats[3]);
+    try testing.expectEqual(b, r.store.newest);
+
+    var live: std.ArrayList(u32) = .empty;
+    defer live.deinit(gpa);
+    try r.store.stillPlanned(&plan, &live);
+    try testing.expectEqualSlices(u32, &.{c}, live.items);
+    for (live.items) |id| _ = try r.store.evict(id);
+    // the turn saved under b's old id is still in RAM
+    try testing.expect(r.store.entry(b).ram);
+}

@@ -139,6 +139,9 @@ pub const Sessions = struct {
     stop_s: u32 = 60,
     stop_bytes: ?u64 = null,
     stop_keys: std.ArrayList(sessions.prefix.Digest) = .empty,
+    /// rank 0: the spills `poolPlan` named, by identity, until an admission applies them (`resumePlanned`)
+    spill_plan: std.ArrayList(sessions.store.Planned) = .empty,
+    spill_ids: std.ArrayList(u32) = .empty,
 
     pub const DsSet = struct { ctx: *anyopaque, set: *const fn (ctx: *anyopaque, slot: u32, valid: u64) void, get: ?*const fn (*anyopaque, u32) u64 = null };
 
@@ -372,6 +375,8 @@ pub const Sessions = struct {
         for (s.hist) |*h| h.deinit(s.gpa);
         for (s.keys) |*k| k.deinit(s.gpa);
         s.stop_keys.deinit(s.gpa);
+        s.spill_plan.deinit(s.gpa);
+        s.spill_ids.deinit(s.gpa);
         s.names.deinit();
         s.gpa.destroy(s);
     }
@@ -627,7 +632,40 @@ pub const Sessions = struct {
 
     /// The pool decision for a request (kv/sess.zig `admit`; the round planner's: kv/sched.zig).
     pub fn poolPlan(s: *Sessions, n: u64, max_new: u64, hit: ?sessions.store.Hit, held: []const u32, extra: u32, spills: *std.ArrayList(u32)) !kv.sess.Plan {
-        return kv.sess.admit(&s.store, hit, n, max_new, s.kx.slot.capacity, held, extra, spills);
+        const p = try kv.sess.admit(&s.store, hit, n, max_new, s.kx.slot.capacity, held, extra, spills);
+        // one record an id (a pass plans again for every waiting request): bounded by the entries
+        for (spills.items) |id| {
+            const now = s.store.planned(id);
+            for (s.spill_plan.items) |*x| {
+                if (x.id == id) {
+                    x.* = now;
+                    break;
+                }
+            } else try s.spill_plan.append(s.gpa, now);
+        }
+        return p;
+    }
+
+    /// The planned spills that are still the planned RAM entries; the followers get this list, so every rank agrees.
+    fn livePlanned(s: *Sessions, spills: []const u32) ![]const u32 {
+        if (spills.len == 0) {
+            s.spill_plan.clearRetainingCapacity();
+            return spills;
+        }
+        var plan: std.ArrayList(sessions.store.Planned) = .empty;
+        defer plan.deinit(s.gpa);
+        for (spills) |id| {
+            var known: ?sessions.store.Planned = null;
+            for (s.spill_plan.items) |x| {
+                if (x.id == id) known = x;
+            }
+            // an id never planned here is checked as it stands (live and in RAM)
+            if (known orelse if (s.store.index.has(id)) s.store.planned(id) else null) |p| try plan.append(s.gpa, p);
+        }
+        s.spill_plan.clearRetainingCapacity();
+        try s.store.stillPlanned(plan.items, &s.spill_ids);
+        if (s.spill_ids.items.len != spills.len) std.log.scoped(.dsv41).info("sessions: {d} of {d} planned spills left RAM before the admission; it spills the rest", .{ spills.len - s.spill_ids.items.len, spills.len });
+        return s.spill_ids.items;
     }
 
     pub const Resumed = struct { at: u64 = 0, damaged: bool = false, miss: sessions.store.Miss = .{} };
@@ -636,8 +674,9 @@ pub const Sessions = struct {
     pub fn resumePlanned(s: *Sessions, prompt: []const u32, need: u32, hit: ?sessions.store.Hit, spills: []const u32, miss: sessions.store.Miss) !Resumed {
         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
         s.stats.admits += 1;
-        try s.f.sendSessAdmit(need, spills, s.keys[s.cur()].items);
-        try s.applyAdmit(need, spills);
+        const live = try s.livePlanned(spills);
+        try s.f.sendSessAdmit(need, live, s.keys[s.cur()].items);
+        try s.applyAdmit(need, live);
         s.ds_valid[s.cur()] = 0;
         var r = try s.resumeHit(prompt, hit);
         r.miss = miss;
