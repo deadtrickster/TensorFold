@@ -193,7 +193,7 @@ pub const GpuTarget = struct {
     /// TF_DSV41_SESSION_MARKS: 0 (default) | 1.
     /// The served shape in replay mode saves a turn's end (TF_DSV41_SESSION_KEEP_REPLY).
     fn keepsReply(t: *const GpuTarget) bool {
-        return t.f.keep_reply and pf.state(t.f).mode == .replay;
+        return t.f.keep_reply and pf.state(t.f).mode == .replay and @import("kv/canon.zig").rows == 0;
     }
 
     pub fn sessionMarksEnv() !bool {

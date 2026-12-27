@@ -156,6 +156,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_DSV41_POOL_TOKENS", .scope = .dsv41, .kind = .u64, .forms = "a whole unsigned 64-bit token count" },
     .{ .name = "TF_DSV41_KV_SPLIT_UNION_MIB", .scope = .dsv41, .kind = .u64, .max = std.math.maxInt(i64) >> 20, .forms = "a whole MiB count from 0 to 8796093022207" },
     .{ .name = "TF_DSV41_PREFILL_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count" },
+    .{ .name = "TF_DSV41_CANON_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count, a multiple of 16 (0, the default: off; N: prompt snapshots, marks and pieces only at multiples of N rows, so a resumed prompt reads as a cold one; no turn-end saves)" },
     .{ .name = "TF_DSV41_PREFILL_DECODE_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count (cap prefill rows per round while decoders are active; 0 disables)" },
     .{ .name = "TF_DSV41_PREFILL_OLDEST_PCT", .scope = .dsv41, .kind = .u64, .trim = " ", .max = 100, .forms = "an integer percentage from 0 to 100 (minimum share for the oldest prefill, 0 disables)" },
     .{ .name = "TF_DSV41_INDEX_BUDGET_MIB", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .max = 4096, .forms = "a whole MiB count from 1 to 4096" },

@@ -372,6 +372,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_CALIB_BUDGET_MS` | tool, test | other |
 | `TF_DSV41_CALIB_CYCLE` | tool, test | other |
 | `TF_DSV41_CALIB_DEEP_REPS` | tool, test | other |
+| `TF_DSV41_CANON_ROWS` | tool, test | other |
 | `TF_DSV41_CALIB_DIGEST` | tool, test | other |
 | `TF_DSV41_CALIB_DIR` | tool, test | writes, loads |
 | `TF_DSV41_CALIB_FILE` | tool, test | loads |

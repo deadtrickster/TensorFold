@@ -3,6 +3,7 @@
 const std = @import("std");
 const sess = @import("sess.zig");
 const sessions = @import("sessions");
+const canon = @import("canon.zig");
 
 pub const grid: u64 = 16;
 pub const GiB: f64 = @floatFromInt(@as(u64, 1) << 30);
@@ -17,7 +18,8 @@ pub fn pieceEnd(done: u64, target: u64, budget: u64, g: u64) u64 {
 
 /// The last grid point strictly before a prompt's end.
 pub fn snapshotPoint(n: u64) u64 {
-    return if (n > 0) (n - 1) / grid * grid else 0;
+    const g = canon.grid(grid);
+    return if (n > 0) (n - 1) / g * g else 0;
 }
 
 /// A piece of t s is followed by >= t (1 - share) / share s (and a round) of decode; none decoding: no wait.
@@ -193,6 +195,10 @@ pub const Settings = struct {
         var s: Settings = .{};
         if (try envInt("TF_DSV41_PREFILL_ROWS")) |v| s.rows = v;
         if (try envInt("TF_DSV41_PREFILL_DECODE_ROWS")) |v| s.decode_rows = v;
+        if (try envInt("TF_DSV41_CANON_ROWS")) |v| {
+            if (v % grid != 0) return error.BadSettings;
+            canon.rows = v;
+        }
         s.debt_bound = try @import("sys").environment.read(bool, "TF_DSV41_DEBT_BOUND", false);
         if (try envInt("TF_DSV41_PREFILL_OLDEST_PCT")) |pct| {
             if (pct > 100) return error.BadSettings;
@@ -485,7 +491,7 @@ pub const Planner = struct {
     pub fn leaving(p: *const Planner, key: usize) ?u64 {
         for (p.seqs.items) |x| if (x.key == key) {
             if (x.decoding or x.damaged or x.save_at == null) return null;
-            if (x.done % grid != 0 or x.done < p.s.session_min or x.done <= x.cached) return null;
+            if (x.done % canon.grid(grid) != 0 or x.done < p.s.session_min or x.done <= x.cached) return null;
             return x.done;
         };
         return null;
@@ -550,7 +556,7 @@ pub const Planner = struct {
             if (first != waiting.items[0] and (allow or first.n - 1 - first.done <= p.s.short)) {
                 const fraction: u64 = @intCast(@as(u128, budget) * pct / 100);
                 const share = @min(budget, @max(grid, fraction / grid * grid));
-                reserved = pieceEnd(first.done, first.target(), share, grid) - first.done;
+                reserved = pieceEnd(first.done, first.target(), share, canon.grid(grid)) - first.done;
                 oldest = first;
                 if (due) first_only = false; // else the oldest is the one that ends now: nobody older waits
             }
@@ -571,7 +577,7 @@ pub const Planner = struct {
             if (x == oldest) reserved = 0;
             const spend = budget -| reserved;
             if (spend == 0) continue;
-            const end = pieceEnd(x.done, x.target(), spend, grid);
+            const end = pieceEnd(x.done, x.target(), spend, canon.grid(grid));
             // pieceEnd normally guarantees one grid step, even if it would
             // consume the rows that this round has set aside for the oldest.
             if (reserved != 0 and end - x.done > spend) continue;

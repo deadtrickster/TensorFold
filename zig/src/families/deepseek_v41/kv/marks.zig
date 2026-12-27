@@ -93,7 +93,8 @@ pub fn plan(n: u64, at: u64, limit: u64, final: ?u64, h: Hints, r: Rules, out: *
     for (cand, 0..) |c_, i| {
         if (m >= r.max or m >= marks.len) break;
         const c0 = c_ orelse continue;
-        const c = c0 / r.grid * r.grid;
+        const g = @import("canon.zig").grid(r.grid);
+        const c = c0 / g * g;
         const gap = if (i == 2) r.gap else r.near;
         if (c < r.min or c < at + gap or c > limit or c + gap > end) continue;
         const near = for (marks[0..m]) |x| {
@@ -218,4 +219,14 @@ test "a letibot first turn: the late block's start and the system block's end, e
     try t.expectEqualSlices(u64, &.{29600}, plan(29603, 29584, 29602, 29600, h, .{}, &buf));
     // another session (its late block parts at once) resumed at 29,440: the block's end again
     try t.expectEqualSlices(u64, &.{ 29584, 29728 }, plan(29740, 29440, 29739, 29728, h, .{}, &buf));
+}
+
+test "canonical rows: marks floor to the canonical grid, one where two fall together" {
+    const canon = @import("canon.zig");
+    canon.rows = 2048;
+    defer canon.rows = 0;
+    var buf: [max_cuts]u64 = undefined;
+    const h: Hints = .{ .starts = &.{ 1, 29440, 29597, 29600 }, .shared = &.{ 27549, 29085, 29597 } };
+    // the final save is the caller's canonical point (ced.savePoint): 28,672
+    try t.expectEqualSlices(u64, &.{ 26624, 28672 }, plan(29602, 0, 29601, 28672, h, .{}, &buf));
 }
