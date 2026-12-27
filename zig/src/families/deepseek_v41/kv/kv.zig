@@ -12,6 +12,7 @@ pub const sess = @import("sess.zig");
 pub const sched = @import("sched.zig");
 pub const progress = @import("progress.zig");
 pub const marks = @import("marks.zig");
+pub const canon = @import("canon.zig");
 pub const vision_pieces = @import("vision_pieces.zig");
 
 test {

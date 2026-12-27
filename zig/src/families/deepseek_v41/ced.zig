@@ -40,7 +40,7 @@ pub fn tailOf(end: u64) Tail {
 
 /// The last grid point strictly before a prompt's end.
 pub fn snapshotPoint(n: u64) u64 {
-    const g = @import("kv/canon.zig").grid(grid);
+    const g = @import("kv").canon.grid(grid);
     return if (n > 0) (n - 1) / g * g else 0;
 }
 
