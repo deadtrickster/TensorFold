@@ -44,8 +44,8 @@ pub const Options = struct {
     rewind: bool = false,
     /// TF_DSV41_SESSION_DISK_THREAD=1: files written and read on the store's thread, the wait agreed (session_jobs.zig)
     disk_thread: bool = false,
-    /// TF_DSV41_SESSION_KEEP_REPLY (default 1): the served shape saves a turn's end, the reply included
-    keep_reply: bool = true,
+    /// TF_DSV41_SESSION_KEEP_REPLY (default 0): the served shape saves a turn's end, the reply included
+    keep_reply: bool = false,
     /// TF_DSV41_SESSION_STOP_S (default 60; 0: off): a planned stop parks idle chats to NVMe for up to this long
     stop_s: u32 = 60,
     /// TF_DSV41_SESSION_STOP_GIB: bytes the stop writes at most (null: 90% of the NVMe budget, so no trim takes them)
